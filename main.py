@@ -1,3 +1,4 @@
+# main.py
 import logging
 import threading
 
@@ -8,7 +9,9 @@ from src.interface.position import Position
 from src.interface.order import Order
 
 from src.pipeline.access import bootstrap
+from src.pipeline.window import DEPTH_BY_TF, validate
 from src.analysis.analysis import Analysis
+from src.logic.m_average import DEFAULT_PER_TF_CONFIG
 from src.worker.stop_loss import start as start_stop_loss
 
 
@@ -22,6 +25,15 @@ def _safe_on_bar(analysis, symbol, tf, candle):
         log.exception("analysis.on_bar failed  symbol=%s  tf=%s", symbol, tf)
 
 
+# ── Stage 0: config sanity ─────────────────────────────────────
+# Fail loud BEFORE connecting if any depth can't run its TF.
+validate(
+    Analysis.MIN_BARS_BY_TF,
+    {tf: cfg.slow.period for tf, cfg in DEFAULT_PER_TF_CONFIG.items()},
+)
+log.info("window depths: %s", DEPTH_BY_TF)
+
+
 # ── Stage 1: connection ────────────────────────────────────────
 conn = Connection()
 conn._startup()
@@ -33,11 +45,16 @@ pos   = Position()
 order = Order()
 
 # ── Stage 3: data ingest ───────────────────────────────────────
-layer = bootstrap(conn, mw, symbols=["XAUUSDm"], months=3, depth=500)
+# Per-TF depth comes from src.pipeline.window.DEPTH_BY_TF.
+layer = bootstrap(
+    conn, mw,
+    symbols=["XAUUSDm"],
+    months=3,
+    depth=DEPTH_BY_TF,        # ← dict instead of a single int
+)
 
 # ── Stage 4: analysis ──────────────────────────────────────────
-analysis = Analysis(layer.md, layer.windows)
-analysis.order = order
+analysis = Analysis(layer.windows)
 for (sym, tf) in list(layer.windows.keys()):
     layer.feed.subscribe(
         sym, tf,

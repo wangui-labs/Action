@@ -77,6 +77,7 @@ class SessionCalendar:
         return datetime.combine(
             week_start_date,
             datetime.min.time().replace(hour=SessionCalendar.SESSION_START_HOUR),
+            tzinfo=NY,          # ← add this
         )
 
     @staticmethod

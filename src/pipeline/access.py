@@ -29,7 +29,7 @@ from src.interface.connection import Connection
 from src.interface.marketwatch import MarketWatch
 from src.pipeline.fetch import Fetcher, LiveFeed
 from src.pipeline.settings import FALLBACK_SYMBOL, FETCH_TFS, TF_MINUTES
-from src.pipeline.window import Window
+from src.pipeline.window import Window, DEFAULT_DEPTH, depth_for
 
 log = logging.getLogger(__name__)
 
@@ -161,8 +161,8 @@ def bootstrap(
     fetcher = Fetcher(months=months, workers=workers)
     feed    = LiveFeed(fetcher, poll_interval_s=poll_interval_s)
 
-    log.info("bootstrap start  symbols=%s  tfs=%s  months=%d  depth=%d  workers=%d",
-             symbols, list(tfs), months, depth, workers)
+    log.info("bootstrap start  symbols=%s  tfs=%s  months=%d  depth=%s  workers=%d",
+            symbols, list(tfs), months, depth, workers)
 
     # 1. backfill
     for sym in symbols:
@@ -175,7 +175,7 @@ def bootstrap(
     windows: dict[tuple[str, str], Window] = {}
     for sym in symbols:
         for tf in tfs:
-            w = Window(depth)
+            w = Window(depth_for(tf) if isinstance(depth, dict) else depth)
             w.seed(md.get(sym, tf, months=months))
             windows[(sym, tf)] = w
             log.info("window seeded    symbol=%s  tf=%-3s  bars=%d",

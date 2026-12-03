@@ -10,7 +10,7 @@ Usage:
 import shutil
 from pathlib import Path
 
-ROOT = Path(r"E:\VS Code\Action\Action")
+ROOT = Path(r"E:\VS Code\Action")
 
 SKIP = {".venv312", ".venv", "venv", ".git", "data", "node_modules"}
 

@@ -20,7 +20,7 @@ class SLPolicy:
     manage_manual: bool = True
 
     # ── risk per trade (USD) ────────────────────────────────────
-    risk_usd: float = 10.0
+    risk_usd: float = 20.0
 
     # ── reward target (RR ratio: 1.0, 2.0, 4.0) ─────────────────
     rr_ratio: float = 2.0

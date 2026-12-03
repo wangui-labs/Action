@@ -1,48 +1,41 @@
 # src/analysis/__init__.py
 """
-Analysis package.
+Package facade.
 
-Public API:
+Direct imports are preferred:
 
-    from src.analysis import Analysis
-    from src.analysis import label_bars, find_consolidations
-    from src.analysis import Flow0, Flow2, FlowResult, ConsolidationResult
-    from src.analysis import FLOW_TFS, Decision
+    from src.analysis.analysis import Analysis, Decision, SetupSink
 
-`main.py` should import only `Analysis` from here.
+This module re-exports a small subset for convenience but does NOT
+import the CLI entry — that would double-load the module when run
+as `python -m`. No side effects at import time.
 """
-from __future__ import annotations
-
-from src.analysis.analysis import Analysis, Decision
-from src.analysis.flow_0 import (
-    Flow0,
-    FlowResult,
-    LabeledBar,
-    label_bars,
-)
-from src.analysis.flow_2 import (
-    FLOW_TFS,
-    MIN_SWING_PIPS,
-    ConsolidationResult,
-    Flow2,
-    find_consolidations,
-    find_consolidations_multi,
+from src.analysis.analysis import (
+    Analysis,
+    Decision,
+    SetupSink,
+    Interpretation,
+    MAOutput,
+    MSSOutput,
+    FractalOutput,
+    FVGOutput,
+    ConsolidationOutput,
+    LiquidityOutput,
+    ProfileOutput,
+    LevelsOutput,
+    QuadOutput,
+    OTEOutput,
+    TargetOutput,
+    StopLossOutput,
+    SECTION_LOGGERS,
+    ALLOWED_TFS,
 )
 
 __all__ = [
-    # main consumer
-    "Analysis",
-    "Decision",
-    # flow_0
-    "Flow0",
-    "FlowResult",
-    "LabeledBar",
-    "label_bars",
-    # flow_2
-    "FLOW_TFS",
-    "MIN_SWING_PIPS",
-    "Flow2",
-    "ConsolidationResult",
-    "find_consolidations",
-    "find_consolidations_multi",
+    "Analysis", "Decision", "SetupSink", "Interpretation",
+    "FractalOutput", "MSSOutput", "MAOutput", "FVGOutput",
+    "ConsolidationOutput", "LiquidityOutput", "ProfileOutput",
+    "LevelsOutput", "QuadOutput", "OTEOutput",
+    "TargetOutput", "StopLossOutput",
+    "SECTION_LOGGERS", "ALLOWED_TFS",
 ]
