@@ -1,19 +1,18 @@
 # src/pipeline/access.py
 """
-Single entry point for market data.
+Single entry point for market data — closed bars only.
 
-    from src.pipeline.access import MarketData, DataLayer, bootstrap
+    layer = bootstrap(conn, mw, symbols=["XAUUSDm"], months=3)
 
-    layer = bootstrap(conn, mw, symbols=["XAUUSDm"], months=3, depth=500)
-    layer.md        # MarketData
-    layer.feed      # LiveFeed (already attached to conn)
-    layer.windows   # dict[(symbol, tf), Window]
+    # ── one-liners (analysis-facing) ────────────────────────────
+    layer.bars("XAUUSDm", "1h")               # closed bars, all history
+    layer.bars("XAUUSDm", "1h", as_of=T)      # no lookahead past T
+    layer.last("XAUUSDm", "1h")               # most recent closed bar
+    layer.snapshot("XAUUSDm")                 # all TFs as-of view
+    layer.reconcile("XAUUSDm")                # truth-maintenance sweep
 
-    md = MarketData(mw)
-    md.get("XAUUSDm", "5m")
-    md.get_multi("XAUUSDm", ["5m","1h","4h"])
-    md.get_last("XAUUSDm", "4h")
-    md.get_universe("4h")
+    # ── one-liner to wire analysis ──────────────────────────────
+    wire_analysis(layer, analysis)            # subscribes analysis.on_bar
 
 Logging: src/logs/pipeline.log + stderr, configured by src/pipeline/__init__.py.
 """
@@ -22,6 +21,8 @@ from __future__ import annotations
 import logging
 import time as _time
 from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
 from typing import Sequence
 
 from src.data_structures.structures import Candle
@@ -29,12 +30,18 @@ from src.interface.connection import Connection
 from src.interface.marketwatch import MarketWatch
 from src.pipeline.fetch import Fetcher, LiveFeed
 from src.pipeline.settings import FALLBACK_SYMBOL, FETCH_TFS, TF_MINUTES
-from src.pipeline.window import Window, DEFAULT_DEPTH, depth_for
+from src.pipeline.window import (
+    Window, ReconcileReport, DEFAULT_DEPTH, depth_for,
+)
 
 log = logging.getLogger(__name__)
 
 _VALID_TFS = frozenset(TF_MINUTES)
 
+
+# ═══════════════════════════════════════════════════════════════════
+# MarketData
+# ═══════════════════════════════════════════════════════════════════
 
 class MarketData:
     """Cache over Fetcher. Owns MarketWatch (for universe), never a Connection."""
@@ -122,24 +129,79 @@ class MarketData:
             raise ValueError(f"months must be > 0, got {months}")
 
 
+# ═══════════════════════════════════════════════════════════════════
+# DataLayer — the analysis-facing façade
+# ═══════════════════════════════════════════════════════════════════
+
 @dataclass
 class DataLayer:
-    """Bag of resources main.py needs after bootstrap(). Not a lifecycle owner."""
+    """
+    Bag of resources + one-liner accessors.
+
+    Every reader supports `as_of: datetime | None`. When supplied, only
+    facts at or before `as_of` are visible. No lookahead, ever.
+    """
 
     md:      MarketData
     fetcher: Fetcher
     feed:    LiveFeed
     windows: dict[tuple[str, str], Window] = field(default_factory=dict)
 
-    def bars(self, symbol: str, tf: str) -> list[Candle]:
-        return self.md.get(symbol, tf)
+    # ── one-liners ───────────────────────────────────────────────
+    def bars(self, symbol: str, tf: str,
+             *, as_of: datetime | None = None) -> list[Candle]:
+        """Closed bars for (symbol, tf), optionally truncated to as_of."""
+        w = self.windows.get((symbol, tf))
+        if w is None:
+            return []
+        return w.closed(as_of=as_of)
 
-    def last(self, symbol: str, tf: str) -> Candle | None:
-        return self.md.get_last(symbol, tf)
+    def last(self, symbol: str, tf: str,
+             *, as_of: datetime | None = None) -> Candle | None:
+        """Most recent closed bar, optionally as_of."""
+        bars = self.bars(symbol, tf, as_of=as_of)
+        return bars[-1] if bars else None
 
+    def snapshot(self, symbol: str,
+                 *, as_of: datetime | None = None) -> dict[str, list[Candle]]:
+        """Full as-of view for one symbol across every TF: {tf: [...Candle]}."""
+        out: dict[str, list[Candle]] = {}
+        for (sym, tf), w in self.windows.items():
+            if sym == symbol:
+                out[tf] = w.closed(as_of=as_of)
+        return out
+
+    # ── legacy accessors (kept for compatibility) ────────────────
     def window(self, symbol: str, tf: str) -> Window | None:
         return self.windows.get((symbol, tf))
 
+    # ── truth maintenance ────────────────────────────────────────
+    def reconcile(self, symbol: str, tf: str | None = None,
+                  months: int | None = None,
+                  *, as_of: datetime | None = None,
+                  ) -> dict[str, ReconcileReport]:
+        """
+        Fetch authoritative history and reconcile each window.
+        Authoritative wins. With as_of, only bars closed ≤ as_of are used.
+        """
+        reports: dict[str, ReconcileReport] = {}
+        tfs = [tf] if tf else [t for (s, t) in self.windows if s == symbol]
+        for t in tfs:
+            w = self.windows.get((symbol, t))
+            if w is None:
+                continue
+            authoritative = self.md.get(symbol, t, months=months, refresh=True)
+            authoritative = [c for c in authoritative if c.tick_volume > 0]
+            if as_of is not None:
+                authoritative = [c for c in authoritative if c.utc_time <= as_of]
+            reports[t] = w.reconcile_with(authoritative)
+            log.info("reconcile %s %s  %s", symbol, t, reports[t].summary())
+        return reports
+
+
+# ═══════════════════════════════════════════════════════════════════
+# bootstrap
+# ═══════════════════════════════════════════════════════════════════
 
 def bootstrap(
     conn: Connection,
@@ -147,13 +209,27 @@ def bootstrap(
     symbols: list[str] | None = None,
     tfs: tuple[str, ...] = FETCH_TFS,
     months: int = 3,
-    depth: int = 500,
+    depth: int | dict[str, int] = 500,
     workers: int = 4,
     poll_interval_s: float = 1.0,
+    snapshot_dir: str | None = None,
+    as_of: datetime | None = None,
+    attach_live: bool = True,          # ← NEW
 ) -> DataLayer:
     """
     Backfill history, build windows, attach live feed. Does NOT own conn.
-    main.py passes it in and keeps ownership.
+
+    depth:           int (applied to every TF) OR dict[str, int] keyed by TF.
+                     When a dict, each TF gets its own depth (from
+                     DEPTH_BY_TF by default in main.py).
+    snapshot_dir:    optional directory for window snapshots (resume support).
+    as_of:           optional cap. If set, bootstrap stops at as_of and does
+                     not attach the live feed (replay mode).
+
+    Contract:
+        • bootstrap subscribes w.push to the feed for every (symbol, tf).
+        • It does NOT wire analysis — call wire_analysis(layer, analysis)
+          separately, after constructing your Analysis instance.
     """
     symbols = list(symbols) if symbols else [FALLBACK_SYMBOL]
 
@@ -161,33 +237,142 @@ def bootstrap(
     fetcher = Fetcher(months=months, workers=workers)
     feed    = LiveFeed(fetcher, poll_interval_s=poll_interval_s)
 
-    log.info("bootstrap start  symbols=%s  tfs=%s  months=%d  depth=%s  workers=%d",
-            symbols, list(tfs), months, depth, workers)
+    log.info("bootstrap start  symbols=%s  tfs=%s  months=%d  depth=%s  as_of=%s",
+             symbols, list(tfs), months, depth, as_of)
 
-    # 1. backfill
+    # 1. backfill (authoritative)
     for sym in symbols:
         t0 = _time.time()
         md.get_multi(sym, tfs, months=months)
-        log.info("backfill done    symbol=%s  elapsed=%.2fs",
-                 sym, _time.time() - t0)
+        log.info("backfill done    symbol=%s  elapsed=%.2fs", sym, _time.time() - t0)
 
-    # 2. build + seed windows
+    # 2. build windows — reconcile against authoritative backfill
     windows: dict[tuple[str, str], Window] = {}
     for sym in symbols:
         for tf in tfs:
-            w = Window(depth_for(tf) if isinstance(depth, dict) else depth)
-            w.seed(md.get(sym, tf, months=months))
-            windows[(sym, tf)] = w
-            log.info("window seeded    symbol=%s  tf=%-3s  bars=%d",
-                     sym, tf, len(w))
+            d = depth_for(tf) if isinstance(depth, dict) else depth
+            w = Window(depth=d, tf=tf, symbol=sym)
 
-    # 3. attach live feed
+            if snapshot_dir:
+                p = Path(snapshot_dir) / f"{sym}_{tf}.json"
+                if p.exists():
+                    try:
+                        w = _load_snapshot(w, p)
+                        log.info("snapshot loaded  symbol=%s  tf=%-3s", sym, tf)
+                    except Exception:
+                        log.exception("snapshot load failed %s %s", sym, tf)
+
+            authoritative = md.get(sym, tf, months=months)
+            authoritative = [c for c in authoritative if c.tick_volume > 0]
+            if as_of is not None:
+                authoritative = [c for c in authoritative if c.utc_time <= as_of]
+
+            report = w.reconcile_with(authoritative)
+            windows[(sym, tf)] = w
+            log.info("window ready     symbol=%s  tf=%-3s  %s",
+                     sym, tf, report.summary())
+
+            if snapshot_dir:
+                _save_snapshot(w, Path(snapshot_dir) / f"{sym}_{tf}.json")
+
+    layer = DataLayer(md=md, fetcher=fetcher, feed=feed, windows=windows)
+
+    # 3. replay mode: do NOT attach live feed
+    if as_of is not None:
+        log.info("bootstrap done (replay)  windows=%d", len(windows))
+        return layer
+
+    # 4. live mode: attach feed + subscribe window pushes
+    # 4. live mode: subscribe window pushes (attach gated by attach_live)
     for (sym, tf), w in windows.items():
         feed.subscribe(sym, tf, w.push)
-    feed.attach(conn)
 
-    log.info("bootstrap done   windows=%d", len(windows))
-    return DataLayer(md=md, fetcher=fetcher, feed=feed, windows=windows)
+    if attach_live:
+        feed.attach(conn)
+        log.info("bootstrap done   windows=%d  attached=True", len(windows))
+    else:
+        log.info("bootstrap done   windows=%d  attached=False "
+                 "(call feed.attach(conn) after wiring analysis)",
+                 len(windows))
+
+    return layer
 
 
-__all__ = ["MarketData", "DataLayer", "bootstrap"]
+# ═══════════════════════════════════════════════════════════════════
+# wire_analysis — one-liner to connect analysis to the feed
+# ═══════════════════════════════════════════════════════════════════
+
+def wire_analysis(layer: DataLayer, analysis) -> None:
+    """
+    Subscribe analysis.on_bar to every (symbol, tf) on the feed.
+
+    Ordering contract:
+        bootstrap already subscribed w.push FIRST.
+        wire_analysis subscribes analysis.on_bar SECOND.
+        LiveFeed must invoke subscribers FIFO per (sym, tf) for this
+        to guarantee "window updated → analysis sees the update."
+
+    Call once, after bootstrap and after constructing Analysis.
+
+        layer = bootstrap(...)
+        analysis = Analysis(layer.windows)
+        wire_analysis(layer, analysis)
+    """
+    for (sym, tf), w in layer.windows.items():
+        layer.feed.subscribe(
+            sym, tf,
+            lambda c, s=sym, t=tf: analysis.on_bar(s, t, c),
+        )
+    log.info("wire_analysis    subscriptions=%d", len(layer.windows))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SNAPSHOT HELPERS
+# ═══════════════════════════════════════════════════════════════════
+
+def _save_snapshot(w: Window, path: Path) -> None:
+    import json
+    data = {
+        "symbol": w.symbol, "tf": w.tf,
+        "closed": [_candle_to_dict(c) for c in w.bars()],
+        "last_reconcile_unix": w._last_reconcile_unix,
+    }
+    path.write_text(json.dumps(data))
+
+
+def _load_snapshot(w: Window, path: Path) -> Window:
+    import json
+    data = json.loads(path.read_text())
+    w._closed.clear()
+    for raw in data.get("closed", []):
+        w._closed.append(_candle_from_dict(raw))
+    w._last_reconcile_unix = int(data.get("last_reconcile_unix", 0))
+    return w
+
+
+def _candle_to_dict(c: Candle) -> dict:
+    return {
+        "index": c.index, "open_time": c.open_time.isoformat(),
+        "symbol": c.symbol, "timeframe": c.timeframe,
+        "unix_time": c.unix_time,
+        "utc_time": c.utc_time.isoformat(), "ny_time": c.ny_time.isoformat(),
+        "open": c.open, "high": c.high, "low": c.low, "close": c.close,
+        "tick_volume": c.tick_volume, "source_indices": list(c.source_indices),
+    }
+
+
+def _candle_from_dict(d: dict) -> Candle:
+    from datetime import datetime as _dt
+    return Candle(
+        index=d["index"], open_time=_dt.fromisoformat(d["open_time"]),
+        symbol=d["symbol"], timeframe=d["timeframe"],
+        unix_time=d["unix_time"],
+        utc_time=_dt.fromisoformat(d["utc_time"]),
+        ny_time=_dt.fromisoformat(d["ny_time"]),
+        open=d["open"], high=d["high"], low=d["low"], close=d["close"],
+        tick_volume=d["tick_volume"],
+        source_indices=tuple(d.get("source_indices", ())),
+    )
+
+
+__all__ = ["MarketData", "DataLayer", "bootstrap", "wire_analysis"]

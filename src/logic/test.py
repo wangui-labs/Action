@@ -1,27 +1,19 @@
 # src/logic/test.py
 """
-Live-feed simulation — poll MT5 for closed bars per TF, analyze as ready.
+Full capability test for fractals.py.
 
-Simulates a production loop:
-
-    while True:
-        for tf in TFs:
-            closed = fetch closed bars for tf
-            if new_bars_since_last_poll:
-                for each new closed bar:
-                    append to windows[tf]
-                    if window has < 3 bars → log WARMUP
-                    else                     → analyze
-        sleep(1)
-
-The test replays this over the last ~5 hours of history: it preloads
-all closed bars, then iterates the merged close-time stream as if
-each event were "a poll found this bar". Every WARMUP and every
-NEW_NODE/NEW_PAIR is exactly what the live loop would emit.
-
+Run:
     python -m src.logic.test
 
-Log: C:\\Users\\user\\Desktop\\Action\\src\\logs\\walkforward_poll.log
+Logs to src/logic/fractals.log (file only — no terminal output).
+
+Exercises:
+    1. analyze_full() on all TFs — raw, labeled, compressed, pairs
+    2. Replay FractalDetector + LegTracker on all TFs — event counts
+    3. Traceability demo on all TFs (bar with LegConfirmed)
+    4. FractalPrinter FULL output on all TFs (capped 5 per kind)
+    5. Cross-TF summary
+    6. equilibrium_price() sanity
 """
 from __future__ import annotations
 
@@ -30,212 +22,370 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-LOG_DIR = Path(r"C:\Users\user\Desktop\Action\src\logs")
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = LOG_DIR / "walkforward_poll.log"
+# ── log file — file only, no terminal handler ─────────────────
+LOG_PATH = Path(__file__).parent / "fractals.log"
 
-fh = logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8")
-fh.setFormatter(logging.Formatter(
-    "%(asctime)s  %(levelname)-5s  %(name)s  %(message)s",
+logger = logging.getLogger("logic.test_fractals")
+logger.setLevel(logging.DEBUG)
+logger.propagate = False
+for h in list(logger.handlers):
+    logger.removeHandler(h)
+
+_fh = logging.FileHandler(LOG_PATH, mode="w", encoding="utf-8")
+_fh.setLevel(logging.DEBUG)
+_fh.setFormatter(logging.Formatter(
+    "%(asctime)s  %(levelname)-5s  %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 ))
-fh.setLevel(logging.DEBUG)
+logger.addHandler(_fh)
 
-ch = logging.StreamHandler()
-ch.setLevel(logging.WARNING)
+# Route FractalPrinter's output to the same file
+print_logger = logging.getLogger("src.logic.fractals.print")
+print_logger.setLevel(logging.INFO)
+print_logger.propagate = False
+for h in list(print_logger.handlers):
+    print_logger.removeHandler(h)
+print_logger.addHandler(_fh)
 
-root = logging.getLogger()
-root.setLevel(logging.DEBUG)
-root.handlers.clear()
-root.addHandler(fh)
-root.addHandler(ch)
+# Quiet the fractal module's internal DEBUG logger
+logging.getLogger("src.logic.fractals").setLevel(logging.WARNING)
+
 
 from src.interface.connection import Connection
-from src.logic.fractals import analyze as fractal_analyze
-from src.data_structures import Candle
-
-
-SYMBOL = "XAUUSDm"
-
-# Each TF gets its own lookback. 1m wants a lot of history, 15m only
-# needs a handful — and 15m bars only close every 15 min so we can't
-# get many in a 5-hour window anyway.
-N_BARS_BY_TF = {
-    "1m":  3000,
-    "5m":   600,
-    "15m":  200,
-}
-
-TF_MINUTES = {"1m": 1, "5m": 5, "15m": 15}
-MIN_BARS_FOR_FRACTAL = 3     # fractal_analyze needs at least 3 bars
+from src.interface.marketwatch import MarketWatch
+from src.pipeline.access import bootstrap
+from src.pipeline.settings import FALLBACK_SYMBOL
+from src.analysis.events import EventBus, Event
+from src.logic.fractals import (
+    analyze_full, equilibrium_price,
+    FractalDetector, LegTracker, FractalPrinter,
+    FullFractalResult, LegConfirmed,
+)
 
 
 # ═══════════════════════════════════════════════════════════════════
-# FETCH — what a live poll does per TF
+# FORMATTERS
 # ═══════════════════════════════════════════════════════════════════
-def fetch_closed(symbol: str, tf: str, n: int) -> list:
-    """Fetch the last n CLOSED bars for tf (start_pos=1 skips live bar)."""
-    import MetaTrader5 as mt5
-    tf_const = {
-        "1m":  mt5.TIMEFRAME_M1,
-        "5m":  mt5.TIMEFRAME_M5,
-        "15m": mt5.TIMEFRAME_M15,
-    }[tf]
-    rates = mt5.copy_rates_from_pos(symbol, tf_const, 1, n)
-    if rates is None or len(rates) == 0:
-        return []
-    fields = set(rates.dtype.names or ())
-    vol_field = "tick_volume" if "tick_volume" in fields else "real_volume"
-    out = []
-    for i, r in enumerate(rates):
-        ts = int(r["time"])
-        utc = datetime.fromtimestamp(ts, tz=timezone.utc)
-        out.append(Candle(
-            index=i, open_time=utc, symbol=symbol, timeframe=tf,
-            unix_time=ts, utc_time=utc, ny_time=utc,
-            open=float(r["open"]), high=float(r["high"]),
-            low=float(r["low"]), close=float(r["close"]),
-            tick_volume=int(r[vol_field]) if vol_field in fields else 0,
-        ))
-    return out
 
+def _fmt_dt(dt) -> str:
+    return dt.strftime("%Y-%m-%d %H:%M") if dt else "—"
 
-def bar_close_unix(bar: Candle) -> int:
-    return bar.unix_time + TF_MINUTES[bar.timeframe] * 60
+def _fmt_dt_unix(unix: int) -> str:
+    return datetime.fromtimestamp(unix, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+def _fmt_price(p: float) -> str:
+    return f"{p:>10.3f}"
+
+def _banner(text: str) -> None:
+    logger.info("=" * 78)
+    logger.info(text)
+    logger.info("=" * 78)
 
 
 # ═══════════════════════════════════════════════════════════════════
-# REPLAY LOOP — same shape as the production poll
+# SECTION 1 — analyze_full() per TF
 # ═══════════════════════════════════════════════════════════════════
-def replay(full_by_tf: dict[str, list]) -> dict:
-    """
-    Walk through time in close-time order, one event per closed bar,
-    exactly as the live poll loop would see them.
-    """
-    log = logging.getLogger("test.walk")
 
-    # Build the merged event stream by CLOSE time
-    tf_order = {"1m": 0, "5m": 1, "15m": 2}
-    events: list[tuple[int, int, str, Candle]] = []
-    for tf, bars in full_by_tf.items():
-        for b in bars:
-            events.append((bar_close_unix(b), tf_order[tf], tf, b))
-    events.sort(key=lambda e: (e[0], e[1]))
+def report_analyze_full(layer, symbol: str, tfs: tuple[str, ...]) -> None:
+    _banner(f"SECTION 1 — analyze_full()  symbol={symbol}")
 
-    log.info("=== POLL-REPLAY  %d events ===", len(events))
-
-    windows: dict[str, list] = {tf: [] for tf in full_by_tf}
-    prev:    dict[str, object] = {tf: None for tf in full_by_tf}
-    warmup_milestones: dict[str, list[int]] = {tf: [] for tf in full_by_tf}
-
-    for evt_idx, (close_unix, _prio, tf, bar) in enumerate(events, 1):
-        close_dt = datetime.fromtimestamp(close_unix, tz=timezone.utc)
-        close_str = close_dt.strftime("%Y-%m-%d %H:%M")
-
-        windows[tf].append(bar)
-        n = len(windows[tf])
-
-        # ── WARMUP PHASE — not enough bars for a fractal yet ──
-        if n < MIN_BARS_FOR_FRACTAL:
-            warmup_milestones[tf].append(n)
-            log.info(
-                "WARMUP  %s  CLOSE_%-3s  %s  C=%-9.2f  "
-                "[%d/%d bars until fractal-ready]",
-                close_str, tf.upper(), close_str, bar.close,
-                n, MIN_BARS_FOR_FRACTAL,
-            )
+    for tf in tfs:
+        bars = layer.bars(symbol, tf)
+        if len(bars) < 3:
+            logger.info("  %-3s  (insufficient bars — skipped)", tf)
             continue
 
-        # ── ANALYZABLE PHASE — run the detector ──────────────
-        result = fractal_analyze(windows[tf], verbose=False)
-        p = prev[tf]
-        new_node = new_pair = None
-        if p is None:
-            if result.nodes: new_node = result.nodes[-1]
-            if result.pairs: new_pair = result.pairs[-1]
-        else:
-            if len(result.nodes) > len(p.nodes): new_node = result.nodes[-1]
-            if len(result.pairs) > len(p.pairs): new_pair = result.pairs[-1]
+        result: FullFractalResult = analyze_full(bars, verbose=False)
 
-        log.info(
-            "EVENT %3d/%d  %s  CLOSE_%-3s  C=%-9.2f  "
-            "nodes=%-3d pairs=%-3d",
-            evt_idx, len(events), close_str, tf.upper(), bar.close,
-            len(result.nodes), len(result.pairs),
-        )
-        if new_node is not None:
-            log.debug(
-                "  NEW_NODE [%s] idx=%-3d %s @%.2f compare=%-5s "
-                "ref_idx=%s between=%s",
-                tf, new_node.index,
-                new_node.swing_type.upper(), new_node.price,
-                new_node.compare,
-                new_node.reference_index, new_node.between_index,
-            )
-        if new_pair is not None:
-            log.debug(
-                "  NEW_PAIR [%s] %s->%s dir=%-4s amp=%.2f",
-                tf,
-                new_pair.start.swing_type.upper(),
-                new_pair.end.swing_type.upper(),
-                new_pair.direction, new_pair.price_amplitude,
+        logger.info("")
+        logger.info("  ── TF=%s  bars=%d  %s", tf, len(bars), result.summary())
+        logger.info("     range : %s  →  %s",
+                    _fmt_dt(bars[0].open_time), _fmt_dt(bars[-1].utc_time))
+
+        if result.compressed:
+            logger.info("     last 5 compressed swings:")
+            for cs in result.compressed[-5:]:
+                tag = "★" if cs.is_valid_extreme else " "
+                collapsed = (f" collapsed_from={cs.collapsed_from}"
+                             if len(cs.collapsed_from) > 1 else "")
+                logger.info(
+                    "       %s idx=%-5d %-4s @%s  cmp=%-5s  ref=%s%s",
+                    tag, cs.index,
+                    cs.swing_type.replace("swing_", "").upper(),
+                    _fmt_price(cs.price), cs.compare,
+                    cs.reference_index, collapsed,
+                )
+
+        if result.pairs:
+            logger.info("     last 3 structural pairs:")
+            for pair in result.pairs[-3:]:
+                logger.info(
+                    "       %s → %s  dir=%-4s  amp=%s  dur=%.1fm",
+                    _fmt_dt(pair.start.ny_time),
+                    _fmt_dt(pair.end.ny_time),
+                    pair.direction,
+                    _fmt_price(pair.price_amplitude),
+                    pair.time_duration_minutes,
+                )
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SECTION 2 — Replay: FractalDetector + LegTracker
+# ═══════════════════════════════════════════════════════════════════
+
+def replay_tf(layer, symbol: str, tf: str) -> None:
+    bars = layer.bars(symbol, tf)
+    if len(bars) < 10:
+        logger.info("  %s %s: not enough bars (%d)", symbol, tf, len(bars))
+        return
+
+    bus = EventBus()
+
+    counts: dict[str, int] = {}
+    confirmed_legs: list[LegConfirmed] = []
+
+    def _count(ev: Event) -> None:
+        counts[ev.kind] = counts.get(ev.kind, 0) + 1
+        if ev.kind == "LegConfirmed":
+            confirmed_legs.append(ev.payload)
+
+    for kind in (
+        "FirstSwingDetected", "SwingHighConfirmed", "SwingLowConfirmed",
+        "CompressedSwingFormed", "CompressedSwingRetired",
+        "CandidateLegStarted", "CandidateLegExtended", "LegConfirmed",
+    ):
+        bus.subscribe(kind, _count)
+
+    window = layer.window(symbol, tf)
+    FractalDetector(symbol=symbol, tf=tf, bus=bus,
+                    windows={(symbol, tf): window}).install()
+    LegTracker(symbol=symbol, tf=tf, bus=bus,
+               windows={(symbol, tf): window}).install()
+
+    for bar in bars:
+        bus.publish(Event(
+            kind="BarClosed", symbol=symbol, tf=tf,
+            unix=bar.unix_time, payload=bar,
+            trace_id=f"{symbol}:{tf}:{bar.unix_time}",
+        ))
+
+    logger.info("")
+    logger.info("  ── Replay TF=%s  bars=%d", tf, len(bars))
+    logger.info("     events fired:")
+    for kind in sorted(counts.keys()):
+        logger.info("       %-25s %d", kind, counts[kind])
+
+    if confirmed_legs:
+        logger.info("     last 5 confirmed legs:")
+        for leg in confirmed_legs[-5:]:
+            logger.info(
+                "       %s %-4s  %s → %s  eq=%s  size=%s  "
+                "formed=%d  confirmed=+%d",
+                _fmt_dt_unix(leg.confirmed_at_unix),
+                leg.direction.upper(),
+                _fmt_price(leg.start_price), _fmt_price(leg.end_price),
+                _fmt_price(leg.equilibrium), _fmt_price(leg.leg_size),
+                leg.duration_bars, leg.confirmation_bars,
             )
 
-        prev[tf] = result
 
-    # ── summary ──────────────────────────────────────────────
-    log.info("=== POLL-REPLAY DONE ===")
-    for tf in full_by_tf:
-        if prev[tf] is not None:
-            log.info("  FINAL %s : %s", tf, prev[tf].summary())
-        else:
-            log.info(
-                "  FINAL %s : NEVER WARMED — only %d bar(s) seen",
-                tf, len(windows[tf]),
-            )
-    return {"events": len(events), "final": prev}
+# ═══════════════════════════════════════════════════════════════════
+# SECTION 3 — Traceability demo (all TFs)
+# ═══════════════════════════════════════════════════════════════════
+
+def demo_traceability(layer, symbol: str, tfs: tuple[str, ...]) -> None:
+    """For each TF: show the cascade on the last bar that fired LegConfirmed."""
+    for tf in tfs:
+        bars = layer.bars(symbol, tf)
+        if len(bars) < 20:
+            logger.info("  TF=%s  (insufficient bars — skip traceability)", tf)
+            continue
+
+        # ── Pass 1: find the last LegConfirmed unix ──────────────
+        found_unixs: list[int] = []
+        bus1 = EventBus()
+
+        def _on_leg(ev: Event) -> None:
+            found_unixs.append(ev.unix)
+
+        bus1.subscribe("LegConfirmed", _on_leg)
+        window1 = layer.window(symbol, tf)
+        FractalDetector(symbol=symbol, tf=tf, bus=bus1,
+                        windows={(symbol, tf): window1}).install()
+        LegTracker(symbol=symbol, tf=tf, bus=bus1,
+                   windows={(symbol, tf): window1}).install()
+
+        for bar in bars:
+            bus1.publish(Event(
+                kind="BarClosed", symbol=symbol, tf=tf,
+                unix=bar.unix_time, payload=bar,
+                trace_id=f"{symbol}:{tf}:{bar.unix_time}",
+            ))
+
+        if not found_unixs:
+            logger.info("  TF=%s  no LegConfirmed events — skipping", tf)
+            continue
+
+        target_unix = found_unixs[-1]
+        target_trace = f"{symbol}:{tf}:{target_unix}"
+
+        # ── Pass 2: replay up to the target bar, capture its events ─
+        bus2 = EventBus()
+        events_all: list[Event] = []
+
+        for kind in (
+            "FirstSwingDetected", "SwingHighConfirmed", "SwingLowConfirmed",
+            "CompressedSwingFormed", "CompressedSwingRetired",
+            "CandidateLegStarted", "CandidateLegExtended", "LegConfirmed",
+        ):
+            bus2.subscribe(kind, lambda e: events_all.append(e))
+
+        window2 = layer.window(symbol, tf)
+        FractalDetector(symbol=symbol, tf=tf, bus=bus2,
+                        windows={(symbol, tf): window2}).install()
+        LegTracker(symbol=symbol, tf=tf, bus=bus2,
+                   windows={(symbol, tf): window2}).install()
+
+        for bar in bars:
+            if bar.unix_time > target_unix:
+                break
+            bus2.publish(Event(
+                kind="BarClosed", symbol=symbol, tf=tf,
+                unix=bar.unix_time, payload=bar,
+                trace_id=f"{symbol}:{tf}:{bar.unix_time}",
+            ))
+
+        events_target = [e for e in events_all if e.unix == target_unix]
+
+        _banner(f"SECTION 3 — Traceability  TF={tf}  "
+                f"bar={_fmt_dt_unix(target_unix)}")
+        logger.info("  trace_id: %s", target_trace)
+        logger.info("  events fired by this bar: %d", len(events_target))
+        for ev in events_target:
+            logger.info("    %-25s  trace=%s", ev.kind, ev.trace_id)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SECTION 4 — FractalPrinter FULL output (all TFs, capped)
+# ═══════════════════════════════════════════════════════════════════
+
+def demo_printer(layer, symbol: str, tfs: tuple[str, ...]) -> None:
+    """FULL-style printer for every TF, capped at 5 events per kind per TF."""
+    for tf in tfs:
+        bars = layer.bars(symbol, tf)
+        if len(bars) < 20:
+            logger.info("  TF=%s  (insufficient bars — skipping printer)", tf)
+            continue
+
+        _banner(f"SECTION 4 — FULL printer  TF={tf}  bars={len(bars)}  "
+                f"(last 500 bars, max 5 events per kind)")
+
+        bus = EventBus()
+        FractalPrinter(bus, max_per_kind=5)
+
+        window = layer.window(symbol, tf)
+        FractalDetector(symbol=symbol, tf=tf, bus=bus,
+                        windows={(symbol, tf): window}).install()
+        LegTracker(symbol=symbol, tf=tf, bus=bus,
+                   windows={(symbol, tf): window}).install()
+
+        for bar in bars[-500:]:
+            bus.publish(Event(
+                kind="BarClosed", symbol=symbol, tf=tf,
+                unix=bar.unix_time, payload=bar,
+                trace_id=f"{symbol}:{tf}:{bar.unix_time}",
+            ))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SECTION 5 — Cross-TF summary
+# ═══════════════════════════════════════════════════════════════════
+
+def cross_tf_summary(layer, symbol: str, tfs: tuple[str, ...]) -> None:
+    _banner("SECTION 5 — Cross-TF summary")
+
+    logger.info("  %-4s  %-6s  %-7s  %-11s  %-8s  %-6s  %-8s",
+                "TF", "bars", "raw", "compressed", "pairs", "valid", "collapsed")
+    logger.info("  " + "-" * 70)
+
+    for tf in tfs:
+        bars = layer.bars(symbol, tf)
+        if len(bars) < 3:
+            logger.info("  %-4s  %-6d  (insufficient bars)", tf, len(bars))
+            continue
+        r = analyze_full(bars, verbose=False)
+        valid = sum(1 for cs in r.compressed if cs.is_valid_extreme)
+        collapsed_total = sum(len(cs.collapsed_from) - 1 for cs in r.compressed)
+        logger.info("  %-4s  %-6d  %-7d  %-11d  %-8d  %-6d  %-8d",
+                    tf, len(bars), len(r.nodes), len(r.compressed),
+                    len(r.pairs), valid, collapsed_total)
+    logger.info("")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SECTION 6 — equilibrium_price() sanity
+# ═══════════════════════════════════════════════════════════════════
+
+def demo_equilibrium() -> None:
+    _banner("SECTION 6 — equilibrium_price() sanity")
+
+    cases = [(100.0, 30.0, 65.0), (30.0, 100.0, 65.0),
+             (0.0, 100.0, 50.0), (3790.0, 3796.0, 3793.0)]
+    all_ok = True
+    for start, end, expected in cases:
+        got = equilibrium_price(start, end)
+        ok = abs(got - expected) < 1e-9
+        all_ok = all_ok and ok
+        logger.info("  equilibrium(%g, %g) = %.4f  (expected %.4f)  %s",
+                    start, end, got, expected, "✓" if ok else "✗")
+    logger.info("  overall: %s", "PASS" if all_ok else "FAIL")
+    logger.info("")
 
 
 # ═══════════════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════════════
+
 def main() -> int:
-    print(f"Logging to: {LOG_FILE}")
+    symbol = FALLBACK_SYMBOL
+    tfs = ("1m", "5m", "15m", "1h", "4h", "D")
+    months = 3
+
+    logger.info("╔" + "═" * 76 + "╗")
+    logger.info("║" + "  FRACTALS — FULL CAPABILITY TEST".ljust(76) + "║")
+    logger.info("║" + f"  symbol={symbol}  months={months}".ljust(76) + "║")
+    logger.info("║" + f"  log → {LOG_PATH}".ljust(76) + "║")
+    logger.info("╚" + "═" * 76 + "╝")
 
     conn = Connection()
     conn._startup()
 
-    print(f"\n=== LIVE-POLL REPLAY ===")
-    print(f"    symbol={SYMBOL}  TFs={list(N_BARS_BY_TF)}")
-    print(f"    warmup threshold = {MIN_BARS_FOR_FRACTAL} closed bars per TF\n")
-
-    full_by_tf: dict[str, list] = {}
-    for tf, n in N_BARS_BY_TF.items():
-        bars = fetch_closed(SYMBOL, tf, n)
-        if not bars:
-            print(f"  [{tf}] no bars — skipping")
-            continue
-        full_by_tf[tf] = bars
-        print(
-            f"  [{tf}] {len(bars):>3} closed bars  "
-            f"[{bars[0].ny_time:%Y-%m-%d %H:%M} → "
-            f"{bars[-1].ny_time:%Y-%m-%d %H:%M}]"
+    try:
+        mw = MarketWatch()
+        layer = bootstrap(
+            conn=conn, mw=mw, symbols=[symbol], tfs=tfs,
+            months=months, as_of=datetime.now(timezone.utc),
+            attach_live=False,
         )
 
-    if not full_by_tf:
-        print("no data — exiting")
-        conn.disconnect()
-        return 1
+        report_analyze_full(layer, symbol, tfs)
 
-    stats = replay(full_by_tf)
-    print(f"\n=== DONE ===  {stats['events']} events")
-    for tf, r in stats["final"].items():
-        if r is not None:
-            print(f"  final {tf:>3}: {r.summary()}")
-        else:
-            print(f"  final {tf:>3}: NEVER WARMED")
-    print(f"\nLog: {LOG_FILE}")
-    conn.disconnect()
+        _banner("SECTION 2 — Replay: FractalDetector + LegTracker")
+        for tf in tfs:
+            replay_tf(layer, symbol, tf)
+
+        demo_traceability(layer, symbol, tfs)
+        demo_printer(layer, symbol, tfs)
+        cross_tf_summary(layer, symbol, tfs)
+        demo_equilibrium()
+
+    finally:
+        try:
+            conn.disconnect()
+        except Exception:
+            logger.exception("disconnect failed")
+
+    logger.info("done. log written to %s", LOG_PATH)
     return 0
 
 

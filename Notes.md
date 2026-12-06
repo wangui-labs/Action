@@ -234,3 +234,67 @@ Regime indicator	Combine ATR ratio + ADX + Hurst
 Signal-to-noise	mean_return / std_return per bar
 Trade quality	MFE / MAE per trade
 Execution quality	1 − (effective_cost / spread)
+
+
+
+
+
+
+Analysis reads only CLOSED bars. Printers / observers read BOTH closed AND forming.
+
+
+
+
+
+
+
+# Closed bars — all history
+bars = layer.bars("XAUUSDm", "1h")
+
+# Closed bars — no lookahead past Nov 30
+from datetime import datetime, timezone
+cutoff = datetime(2024, 11, 30, tzinfo=timezone.utc)
+bars = layer.bars("XAUUSDm", "1h", as_of=cutoff)
+
+# Most recent closed bar
+last = layer.last("XAUUSDm", "1h")
+
+# Every TF's forming bar (the live view)
+live = layer.now("XAUUSDm")
+
+# Every TF's forming bar — no lookahead
+live = layer.now("XAUUSDm", as_of=cutoff)
+
+# Full as-of snapshot across every TF
+snap = layer.snapshot("XAUUSDm", as_of=cutoff)
+# snap["closed"]["1h"]  → list[Candle]
+# snap["forming"]["4h"] → PartialBar
+
+# Reconcile against authoritative backfill (no lookahead in replay)
+layer.reconcile("XAUUSDm", as_of=cutoff)
+
+# Heartbeat — finalize due forming bars
+layer.flush_until(datetime.now(timezone.utc))
+
+
+
+Problem
+bootstrap() called feed.attach(conn) internally, right after subscribing w.push. main.py then subscribed analysis.on_bar after bootstrap returned. Small race: a bar closing in that window got pushed into the Window but never analysed.
+
+Fix
+bootstrap() gained attach_live: bool = True. With attach_live=False, bootstrap subscribes w.push but does not attach. main.py attaches after wiring analysis:
+
+python
+layer = bootstrap(..., attach_live=False)
+analysis = _SafeAnalysis(Analysis(layer.windows))
+wire_analysis(layer, analysis)
+layer.feed.attach(conn)          # feed starts here — both subscribers in place
+Two-subscriber contract
+Each (symbol, tf) has exactly two subscribers:
+
+#	Subscriber	Installed by	Does
+1	Window.push	bootstrap	Append closed bar to window
+2	Analysis.on_bar	wire_analysis	Run analysis on the new bar
+Order is load-bearing. w.push first (window updated), then analysis.on_bar (reads window). Relies on LiveFeed invoking subscribers FIFO per (symbol, tf).
+
+6 pairs × 2 = 12 subscriptions. That's correct — do not dedupe to 6.
