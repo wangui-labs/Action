@@ -86,3 +86,20 @@ Recommending  a buy  entry
 
 
 
+Analysis
+After a leg confirms (price retraces 50%), the next move either continues the leg's direction or reverses it
+
+Baseline first. Take all confirmed legs, and for each, record: did price hit B (leg extreme) before hitting A (origin), within N bars after confirmation? That single binary — "B before A" vs "A before B" — is the cleanest continuation/reversal proxy, and it has an obvious base rate (~50% if random). Compare your classifier's CONTINUATION/REVERSAL split to that. If your labels don't beat "B before A" coin-flip, the four-way taxonomy is overbuilt.
+
+Fix the 0.618/0.786 bug before trusting anything that says "OTE."
+
+State the forward window and rerun. If the numbers collapse when you bound it, they were look-ahead.
+
+Add the missing LegInvalidated event to LegTracker (price crosses A before equilibrium) — otherwise the live system can't even represent "A broken," which the report treats as first-class.
+
+Bottom line
+Is reversal/continuation/neither important? Yes — it's the central question of a leg-retrace system.
+
+Is what you tested it? You tested *a* version, and it produced output, but the OTE input is provably wrong, the forward window is unstated (likely look-ahead), and the label is dominated by a near-inevitable event. So the 23/3/2/2 split is not yet evidence of anything.
+
+Ship criterion: don't gate on this label until (a) OTE band is correct, (b) window is bounded and logged, (c) you've shown it beats the "B-before-A" base rate. Until then it's a useful diagnostic, not a signal.

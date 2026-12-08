@@ -338,7 +338,6 @@ class LegConfirmed:
     duration_bars: int
     confirmation_bars: int
     started_at_unix: int
-    confirmed_at_unix: int
     trace_id: str
 
 
