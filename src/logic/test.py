@@ -10,10 +10,12 @@ Logs to src/logic/fractals.log (file only — no terminal output).
 Exercises:
     1. analyze_full() on all TFs — raw, labeled, compressed, pairs
     2. Replay FractalDetector + LegTracker on all TFs — event counts
+    2.5 Projection analysis — EquilibriumProjectionUpdated behavior
     3. Traceability demo on all TFs (bar with LegConfirmed)
     4. FractalPrinter FULL output on all TFs (capped 5 per kind)
     5. Cross-TF summary
     6. equilibrium_price() sanity
+    7. Projection accuracy audit
 """
 from __future__ import annotations
 
@@ -60,6 +62,30 @@ from src.logic.fractals import (
     analyze_full, equilibrium_price,
     FractalDetector, LegTracker, FractalPrinter,
     FullFractalResult, LegConfirmed,
+)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# ALL EVENT KINDS — one list, used by every subscriber
+# ═══════════════════════════════════════════════════════════════════
+
+ALL_EVENT_KINDS = (
+    "FirstSwingDetected",
+    "SwingHighConfirmed",
+    "SwingLowConfirmed",
+    "CompressedSwingFormed",
+    "CompressedSwingRetired",
+    "CandidateLegStarted",
+    "CandidateLegExtended",
+    "EquilibriumProjectionUpdated",
+    "LegConfirmed",
+)
+
+TIER3_KINDS = (
+    "CandidateLegStarted",
+    "CandidateLegExtended",
+    "EquilibriumProjectionUpdated",
+    "LegConfirmed",
 )
 
 
@@ -130,14 +156,14 @@ def report_analyze_full(layer, symbol: str, tfs: tuple[str, ...]) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# SECTION 2 — Replay: FractalDetector + LegTracker
+# SECTION 2 — Replay: FractalDetector + LegTracker (all event kinds)
 # ═══════════════════════════════════════════════════════════════════
 
-def replay_tf(layer, symbol: str, tf: str) -> None:
+def replay_tf(layer, symbol: str, tf: str) -> dict:
     bars = layer.bars(symbol, tf)
     if len(bars) < 10:
         logger.info("  %s %s: not enough bars (%d)", symbol, tf, len(bars))
-        return
+        return {}
 
     bus = EventBus()
 
@@ -149,11 +175,7 @@ def replay_tf(layer, symbol: str, tf: str) -> None:
         if ev.kind == "LegConfirmed":
             confirmed_legs.append(ev.payload)
 
-    for kind in (
-        "FirstSwingDetected", "SwingHighConfirmed", "SwingLowConfirmed",
-        "CompressedSwingFormed", "CompressedSwingRetired",
-        "CandidateLegStarted", "CandidateLegExtended", "LegConfirmed",
-    ):
+    for kind in ALL_EVENT_KINDS:
         bus.subscribe(kind, _count)
 
     window = layer.window(symbol, tf)
@@ -173,7 +195,7 @@ def replay_tf(layer, symbol: str, tf: str) -> None:
     logger.info("  ── Replay TF=%s  bars=%d", tf, len(bars))
     logger.info("     events fired:")
     for kind in sorted(counts.keys()):
-        logger.info("       %-25s %d", kind, counts[kind])
+        logger.info("       %-30s %d", kind, counts[kind])
 
     if confirmed_legs:
         logger.info("     last 5 confirmed legs:")
@@ -188,9 +210,110 @@ def replay_tf(layer, symbol: str, tf: str) -> None:
                 leg.duration_bars, leg.confirmation_bars,
             )
 
+    return {"counts": counts, "legs": confirmed_legs}
+
 
 # ═══════════════════════════════════════════════════════════════════
-# SECTION 3 — Traceability demo (all TFs)
+# SECTION 2.5 — Projection analysis (EquilibriumProjectionUpdated)
+# ═══════════════════════════════════════════════════════════════════
+
+def projection_analysis(layer, symbol: str, tfs: tuple[str, ...]) -> None:
+    """
+    For each TF: collect every EquilibriumProjectionUpdated event and
+    analyze how the projection level moved over the leg's life.
+    """
+    _banner("SECTION 2.5 — EquilibriumProjectionUpdated analysis")
+
+    for tf in tfs:
+        bars = layer.bars(symbol, tf)
+        if len(bars) < 20:
+            logger.info("  TF=%s  (insufficient bars — skipped)", tf)
+            continue
+
+        # Per-leg projection history: keyed by (start_unix, direction)
+        projections_by_leg: dict[tuple[int, str], list[dict]] = {}
+        projections_all: list[tuple[Event, dict]] = []
+
+        bus = EventBus()
+
+        def _collect_proj(ev: Event) -> None:
+            p = ev.payload
+            key = (p["leg_unix_start"], p["direction"])
+            projections_by_leg.setdefault(key, []).append(p)
+            projections_all.append((ev, p))
+
+        bus.subscribe("EquilibriumProjectionUpdated", _collect_proj)
+
+        window = layer.window(symbol, tf)
+        FractalDetector(symbol=symbol, tf=tf, bus=bus,
+                        windows={(symbol, tf): window}).install()
+        LegTracker(symbol=symbol, tf=tf, bus=bus,
+                   windows={(symbol, tf): window}).install()
+
+        for bar in bars:
+            bus.publish(Event(
+                kind="BarClosed", symbol=symbol, tf=tf,
+                unix=bar.unix_time, payload=bar,
+                trace_id=f"{symbol}:{tf}:{bar.unix_time}",
+            ))
+
+        if not projections_all:
+            logger.info("")
+            logger.info("  ── TF=%s  (no projections fired)", tf)
+            continue
+
+        logger.info("")
+        logger.info("  ── TF=%s  projections=%d  legs_with_projections=%d",
+                    tf, len(projections_all), len(projections_by_leg))
+
+        # Show up to 3 sample legs with their projection paths
+        for key, projs in list(projections_by_leg.items())[-3:]:
+            start_unix, direction = key
+            first = projs[0]
+            last = projs[-1]
+            total_delta = last["equilibrium"] - first["equilibrium"]
+            logger.info("     leg %s @ %s  dir=%s  projections=%d",
+                        _fmt_dt_unix(start_unix),
+                        _fmt_dt_unix(first["leg_unix_end"]),
+                        direction, len(projs))
+            logger.info("       first eq : %s  (from leg %s → %s)",
+                        _fmt_price(first["equilibrium"]),
+                        _fmt_price(first["start_price"]),
+                        _fmt_price(first["end_price"]))
+            logger.info("       last  eq : %s  (from leg %s → %s)",
+                        _fmt_price(last["equilibrium"]),
+                        _fmt_price(last["start_price"]),
+                        _fmt_price(last["end_price"]))
+            logger.info("       net move : %+.5f  over %d projections",
+                        total_delta, len(projs) - 1)
+            logger.info("       last dist: %s  (%.2f%% of leg)",
+                        _fmt_price(last["distance_to_eq"]),
+                        last["distance_pct"] * 100)
+
+        # Cross-check: every projection should be between start and end
+        bad = 0
+        for ev, p in projections_all:
+            lo = min(p["start_price"], p["end_price"])
+            hi = max(p["start_price"], p["end_price"])
+            if not (lo <= p["equilibrium"] <= hi):
+                bad += 1
+        logger.info("     sanity: eq between start/end for all projections: %s",
+                    "PASS" if bad == 0 else f"FAIL ({bad} out of range)")
+
+        # Cross-check: retrace_direction consistency
+        bad_dir = 0
+        for ev, p in projections_all:
+            expected = "down" if p["direction"] == "up" else "up"
+            if p["retrace_direction"] != expected:
+                bad_dir += 1
+        logger.info("     sanity: retrace_direction correct: %s",
+                    "PASS" if bad_dir == 0 else f"FAIL ({bad_dir})")
+
+    logger.info("")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# SECTION 3 — Traceability demo (all TFs, all event kinds)
 # ═══════════════════════════════════════════════════════════════════
 
 def demo_traceability(layer, symbol: str, tfs: tuple[str, ...]) -> None:
@@ -233,11 +356,7 @@ def demo_traceability(layer, symbol: str, tfs: tuple[str, ...]) -> None:
         bus2 = EventBus()
         events_all: list[Event] = []
 
-        for kind in (
-            "FirstSwingDetected", "SwingHighConfirmed", "SwingLowConfirmed",
-            "CompressedSwingFormed", "CompressedSwingRetired",
-            "CandidateLegStarted", "CandidateLegExtended", "LegConfirmed",
-        ):
+        for kind in ALL_EVENT_KINDS:
             bus2.subscribe(kind, lambda e: events_all.append(e))
 
         window2 = layer.window(symbol, tf)
@@ -262,7 +381,7 @@ def demo_traceability(layer, symbol: str, tfs: tuple[str, ...]) -> None:
         logger.info("  trace_id: %s", target_trace)
         logger.info("  events fired by this bar: %d", len(events_target))
         for ev in events_target:
-            logger.info("    %-25s  trace=%s", ev.kind, ev.trace_id)
+            logger.info("    %-30s  trace=%s", ev.kind, ev.trace_id)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -278,7 +397,7 @@ def demo_printer(layer, symbol: str, tfs: tuple[str, ...]) -> None:
             continue
 
         _banner(f"SECTION 4 — FULL printer  TF={tf}  bars={len(bars)}  "
-                f"(last 500 bars, max 5 events per kind)")
+                f"(last 500 bars, max 5 events per kind — all 9 kinds)")
 
         bus = EventBus()
         FractalPrinter(bus, max_per_kind=5)
@@ -343,6 +462,123 @@ def demo_equilibrium() -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# SECTION 7 — Projection accuracy audit
+# ═══════════════════════════════════════════════════════════════════
+
+def projection_accuracy_audit(layer, symbol: str, tfs: tuple[str, ...]) -> None:
+    """
+    For each confirmed leg, find the last EquilibriumProjectionUpdated
+    that fired BEFORE confirmation, and measure how close that
+    projection was to the actual confirmation price.
+
+    If the projection is accurate, the confirmation price should be
+    close to the last projected equilibrium.
+    """
+    _banner("SECTION 7 — Projection accuracy audit")
+
+    for tf in tfs:
+        bars = layer.bars(symbol, tf)
+        if len(bars) < 20:
+            logger.info("  TF=%s  (insufficient bars — skipped)", tf)
+            continue
+
+        # Collect: per-confirmation-trace, the last projection before it
+        projections_by_trace: dict[str, dict] = {}
+        confirmations: list[LegConfirmed] = []
+
+        bus = EventBus()
+
+        def _on_proj(ev: Event) -> None:
+            # Store last projection by the leg it belongs to
+            # (identified by start_unix + direction)
+            p = ev.payload
+            key = f"{p['leg_unix_start']}:{p['direction']}"
+            projections_by_trace[key] = p
+
+        def _on_leg(ev: Event) -> None:
+            confirmations.append(ev.payload)
+
+        bus.subscribe("EquilibriumProjectionUpdated", _on_proj)
+        bus.subscribe("LegConfirmed", _on_leg)
+
+        window = layer.window(symbol, tf)
+        FractalDetector(symbol=symbol, tf=tf, bus=bus,
+                        windows={(symbol, tf): window}).install()
+        LegTracker(symbol=symbol, tf=tf, bus=bus,
+                   windows={(symbol, tf): window}).install()
+
+        for bar in bars:
+            bus.publish(Event(
+                kind="BarClosed", symbol=symbol, tf=tf,
+                unix=bar.unix_time, payload=bar,
+                trace_id=f"{symbol}:{tf}:{bar.unix_time}",
+            ))
+
+        if not confirmations:
+            logger.info("  TF=%s  no confirmations — skipping", tf)
+            continue
+
+        logger.info("")
+        logger.info("  ── TF=%s  confirmations=%d", tf, len(confirmations))
+
+        # Compare each confirmation to its last projection
+        errors: list[float] = []
+        errors_pct: list[float] = []
+        matched = 0
+        no_proj = 0
+
+        for leg in confirmations:
+            key = f"{leg.start_unix}:{leg.direction}"
+            proj = projections_by_trace.get(key)
+            if proj is None:
+                no_proj += 1
+                continue
+            matched += 1
+            err = abs(leg.confirmed_at_price - proj["equilibrium"])
+            err_pct = err / leg.leg_size if leg.leg_size > 0 else 0.0
+            errors.append(err)
+            errors_pct.append(err_pct)
+
+        if not errors:
+            logger.info("     no projections matched to confirmations")
+            continue
+
+        avg_err = sum(errors) / len(errors)
+        avg_err_pct = sum(errors_pct) / len(errors_pct) * 100
+        max_err = max(errors)
+        max_err_pct = max(errors_pct) * 100
+        min_err = min(errors)
+        min_err_pct = min(errors_pct) * 100
+
+        logger.info("     matched     : %d / %d  (no_proj=%d)",
+                    matched, len(confirmations), no_proj)
+        logger.info("     avg error   : %s  (%.2f%% of leg)",
+                    _fmt_price(avg_err), avg_err_pct)
+        logger.info("     min error   : %s  (%.2f%%)",
+                    _fmt_price(min_err), min_err_pct)
+        logger.info("     max error   : %s  (%.2f%%)",
+                    _fmt_price(max_err), max_err_pct)
+
+        # Distribution
+        buckets = {"<1%": 0, "1-3%": 0, "3-5%": 0, "5-10%": 0, ">10%": 0}
+        for e in errors_pct:
+            p = e * 100
+            if p < 1:     buckets["<1%"] += 1
+            elif p < 3:   buckets["1-3%"] += 1
+            elif p < 5:   buckets["3-5%"] += 1
+            elif p < 10:  buckets["5-10%"] += 1
+            else:         buckets[">10%"] += 1
+        logger.info("     error dist  :")
+        for k, v in buckets.items():
+            pct = 100.0 * v / len(errors)
+            bar = "█" * int(pct / 2)
+            logger.info("       %-6s  %3d  (%5.1f%%)  %s",
+                        k, v, pct, bar)
+
+    logger.info("")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # MAIN
 # ═══════════════════════════════════════════════════════════════════
 
@@ -374,10 +610,12 @@ def main() -> int:
         for tf in tfs:
             replay_tf(layer, symbol, tf)
 
+        projection_analysis(layer, symbol, tfs)
         demo_traceability(layer, symbol, tfs)
         demo_printer(layer, symbol, tfs)
         cross_tf_summary(layer, symbol, tfs)
         demo_equilibrium()
+        projection_accuracy_audit(layer, symbol, tfs)
 
     finally:
         try:
