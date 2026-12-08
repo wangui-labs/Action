@@ -23,7 +23,7 @@ class SLPolicy:
     risk_usd: float = 20.0
 
     # ── reward target (RR ratio: 1.0, 2.0, 4.0) ─────────────────
-    rr_ratio: float = 2.0
+    rr_ratio: float = 3.0
 
     # ── breakeven ───────────────────────────────────────────────
     be_at_r: float = 1.0
