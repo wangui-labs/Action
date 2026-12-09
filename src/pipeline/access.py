@@ -8,11 +8,12 @@ Single entry point for market data — closed bars only.
     layer.bars("XAUUSDm", "1h")               # closed bars, all history
     layer.bars("XAUUSDm", "1h", as_of=T)      # no lookahead past T
     layer.last("XAUUSDm", "1h")               # most recent closed bar
-    layer.snapshot("XAUUSDm")                 # all TFs as-of view
+    layer.snapshot("XAUUSDm", as_of=T, tfs={"1m","5m"})  # dirty TFs only
     layer.reconcile("XAUUSDm")                # truth-maintenance sweep
 
     # ── one-liner to wire analysis ──────────────────────────────
-    wire_analysis(layer, analysis)            # subscribes analysis.on_bar
+    wire_analysis_arrival(layer, analysis)    # arrival-driven, per-TF
+    # wire_analysis(layer, analysis)          # legacy, per-(sym,tf) on_bar
 
 Logging: src/logs/pipeline.log + stderr, configured by src/pipeline/__init__.py.
 """
@@ -149,12 +150,12 @@ class DataLayer:
 
     # ── one-liners ───────────────────────────────────────────────
     def bars(self, symbol: str, tf: str,
-             *, as_of: datetime | None = None) -> list[Candle]:
+             *, as_of: datetime | None = None) -> tuple[Candle, ...]:
         """Closed bars for (symbol, tf), optionally truncated to as_of."""
         w = self.windows.get((symbol, tf))
         if w is None:
-            return []
-        return w.closed(as_of=as_of)
+            return ()
+        return w.bars(as_of=as_of)
 
     def last(self, symbol: str, tf: str,
              *, as_of: datetime | None = None) -> Candle | None:
@@ -163,12 +164,23 @@ class DataLayer:
         return bars[-1] if bars else None
 
     def snapshot(self, symbol: str,
-                 *, as_of: datetime | None = None) -> dict[str, list[Candle]]:
-        """Full as-of view for one symbol across every TF: {tf: [...Candle]}."""
-        out: dict[str, list[Candle]] = {}
+                 *, as_of: datetime | None = None,
+                 tfs: set[str] | None = None,
+                 ) -> dict[str, tuple[Candle, ...]]:
+        """
+        As-of view for one symbol across TFs.
+
+        tfs: if given, ONLY these timeframes are returned. TFs not in the set
+             are absent — not returned as stale. This is what the arrival-
+             driven scheduler uses: pass the TFs whose bar just closed.
+        """
+        out: dict[str, tuple[Candle, ...]] = {}
         for (sym, tf), w in self.windows.items():
-            if sym == symbol:
-                out[tf] = w.closed(as_of=as_of)
+            if sym != symbol:
+                continue
+            if tfs is not None and tf not in tfs:
+                continue
+            out[tf] = w.bars(as_of=as_of)
         return out
 
     # ── legacy accessors (kept for compatibility) ────────────────
@@ -183,6 +195,9 @@ class DataLayer:
         """
         Fetch authoritative history and reconcile each window.
         Authoritative wins. With as_of, only bars closed ≤ as_of are used.
+
+        After reconcile, the feed's next_index is bumped to stay ahead of
+        whatever the reconciled window ends at.
         """
         reports: dict[str, ReconcileReport] = {}
         tfs = [tf] if tf else [t for (s, t) in self.windows if s == symbol]
@@ -196,6 +211,12 @@ class DataLayer:
                 authoritative = [c for c in authoritative if c.utc_time <= as_of]
             reports[t] = w.reconcile_with(authoritative)
             log.info("reconcile %s %s  %s", symbol, t, reports[t].summary())
+
+            # Re-seed the feed index so live bars stay ahead of the window.
+            if w.last is not None:
+                self.feed._next_index[(symbol, t)] = w.last.index + 1
+                log.info("reconcile re-seed  %s %s  next_index=%d",
+                         symbol, t, w.last.index + 1)
         return reports
 
 
@@ -214,7 +235,7 @@ def bootstrap(
     poll_interval_s: float = 1.0,
     snapshot_dir: str | None = None,
     as_of: datetime | None = None,
-    attach_live: bool = True,          # ← NEW
+    attach_live: bool = True,
 ) -> DataLayer:
     """
     Backfill history, build windows, attach live feed. Does NOT own conn.
@@ -228,8 +249,10 @@ def bootstrap(
 
     Contract:
         • bootstrap subscribes w.push to the feed for every (symbol, tf).
-        • It does NOT wire analysis — call wire_analysis(layer, analysis)
-          separately, after constructing your Analysis instance.
+        • bootstrap seeds feed._last_unix and feed._next_index from each
+          reconciled window, so the first live bar continues from backfill.
+        • It does NOT wire analysis — call wire_analysis_arrival(layer,
+          analysis) separately, after constructing your Analysis instance.
     """
     symbols = list(symbols) if symbols else [FALLBACK_SYMBOL]
 
@@ -282,10 +305,18 @@ def bootstrap(
         log.info("bootstrap done (replay)  windows=%d", len(windows))
         return layer
 
-    # 4. live mode: attach feed + subscribe window pushes
-    # 4. live mode: subscribe window pushes (attach gated by attach_live)
+    # 4. live mode: subscribe pushes, seed dedupe + index counter from window
     for (sym, tf), w in windows.items():
         feed.subscribe(sym, tf, w.push)
+        last = w.last
+        if last is not None:
+            feed._last_unix[(sym, tf)] = last.unix_time
+            feed.seed_index(sym, tf, last_index=last.index)
+            log.info("bootstrap seed  %s %s  last_index=%d  next_index=%d",
+                     sym, tf, last.index, last.index + 1)
+        else:
+            log.warning("bootstrap: window %s %s is empty — no index seed",
+                        sym, tf)
 
     if attach_live:
         feed.attach(conn)
@@ -299,31 +330,51 @@ def bootstrap(
 
 
 # ═══════════════════════════════════════════════════════════════════
-# wire_analysis — one-liner to connect analysis to the feed
+# wire_analysis_arrival — arrival-driven, per-TF (the real one)
+# ═══════════════════════════════════════════════════════════════════
+
+def wire_analysis_arrival(layer: DataLayer, analysis) -> None:
+    """
+    Fire analysis when a new closed bar enters ANY window.
+
+    Only the TF whose bar just closed is included in that pass. A TF with
+    no new closed bar is NOT re-evaluated — it's absent, not stale.
+
+    One pass per closed bar, per TF. Reducers are idempotent, so per-TF
+    ticks at the same instant are correct (and cheap) without coalescing.
+
+    Ordering contract:
+        bootstrap subscribes w.push FIRST (window updated before analysis).
+        wire_analysis_arrival subscribes this driver SECOND.
+        LiveFeed invokes all subscribers for a bar synchronously, in
+        registration order — so w.push runs before analysis.on_time.
+
+    analysis must expose:
+        on_time(symbol: str, as_of: datetime, tfs: set[str]) -> None
+    """
+    def on_bar_arrived(sym: str, tf: str, candle: Candle) -> None:
+        analysis.on_time(sym, candle.utc_time, {tf})
+
+    for (sym, tf), w in layer.windows.items():
+        layer.feed.subscribe(
+            sym, tf,
+            lambda c, s=sym, t=tf: on_bar_arrived(s, t, c),
+        )
+    log.info("wire_analysis_arrival  subscriptions=%d", len(layer.windows))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# wire_analysis — LEGACY per-(sym,tf) on_bar. Kept for compatibility.
 # ═══════════════════════════════════════════════════════════════════
 
 def wire_analysis(layer: DataLayer, analysis) -> None:
-    """
-    Subscribe analysis.on_bar to every (symbol, tf) on the feed.
-
-    Ordering contract:
-        bootstrap already subscribed w.push FIRST.
-        wire_analysis subscribes analysis.on_bar SECOND.
-        LiveFeed must invoke subscribers FIFO per (sym, tf) for this
-        to guarantee "window updated → analysis sees the update."
-
-    Call once, after bootstrap and after constructing Analysis.
-
-        layer = bootstrap(...)
-        analysis = Analysis(layer.windows)
-        wire_analysis(layer, analysis)
-    """
+    """LEGACY. Subscribe analysis.on_bar to every (symbol, tf) on the feed."""
     for (sym, tf), w in layer.windows.items():
         layer.feed.subscribe(
             sym, tf,
             lambda c, s=sym, t=tf: analysis.on_bar(s, t, c),
         )
-    log.info("wire_analysis    subscriptions=%d", len(layer.windows))
+    log.info("wire_analysis (legacy)  subscriptions=%d", len(layer.windows))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -336,6 +387,9 @@ def _save_snapshot(w: Window, path: Path) -> None:
         "symbol": w.symbol, "tf": w.tf,
         "closed": [_candle_to_dict(c) for c in w.bars()],
         "last_reconcile_unix": w._last_reconcile_unix,
+        # Persist the next index so a snapshot-loaded window can reseed the
+        # feed counter without needing the raw fetch to carry indices.
+        "next_index": (w.last.index + 1) if w.last is not None else 0,
     }
     path.write_text(json.dumps(data))
 
@@ -347,6 +401,7 @@ def _load_snapshot(w: Window, path: Path) -> Window:
     for raw in data.get("closed", []):
         w._closed.append(_candle_from_dict(raw))
     w._last_reconcile_unix = int(data.get("last_reconcile_unix", 0))
+    w._next_index_seed = int(data.get("next_index", 0))
     return w
 
 
@@ -375,4 +430,7 @@ def _candle_from_dict(d: dict) -> Candle:
     )
 
 
-__all__ = ["MarketData", "DataLayer", "bootstrap", "wire_analysis"]
+__all__ = [
+    "MarketData", "DataLayer", "bootstrap",
+    "wire_analysis_arrival", "wire_analysis",
+]

@@ -15,6 +15,17 @@ Contract:
     • Every read can be gated with `as_of` for no-lookahead semantics.
     • reconcile_with() is idempotent; authoritative always wins.
     • A bar is appended only if its close_time is strictly > the last bar's.
+    • Bars only. No ticks. No forming bars. The market has confirmed close.
+
+Index contract
+--------------
+Index is a monotone sequence number per (symbol, tf) assigned at first
+observation. Window.push does not invent an index — it records the one
+supplied by the feed and asserts continuity (previous_index + 1).
+
+Backfill assigns 0..N-1 (Fetcher._fetch_df). LiveFeed is seeded from the
+last index in _closed at bootstrap time and assigns the next for each
+new closed bar. Window.push never sees index < 0.
 
 1m note:
     15 days of 1m = 21,600 bars. fvg._detect_raw is O(n²), so 21,600
@@ -22,12 +33,17 @@ Contract:
 """
 from __future__ import annotations
 
+import bisect
+import logging
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Iterable
 
 from src.data_structures.structures import Candle
+
+
+log = logging.getLogger(__name__)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -100,6 +116,9 @@ class Window:
 
     Reads support an optional `as_of` argument: only bars whose
     close_time ≤ as_of are returned. This is the no-lookahead contract.
+
+    Invariant: _closed is strictly sorted by utc_time (push enforces it).
+    This is what makes `bars(as_of=)` O(log n) via bisect.
     """
 
     def __init__(self, depth: int, *, tf: str, symbol: str = ""):
@@ -110,6 +129,7 @@ class Window:
         self.symbol = symbol
         self._closed: deque[Candle] = deque(maxlen=depth)
         self._last_reconcile_unix: int = 0
+        self._next_index_seed: int = 0   # populated by _load_snapshot
 
     # ── config ───────────────────────────────────────────────────
     @property
@@ -126,9 +146,44 @@ class Window:
 
     # ── ingestion ────────────────────────────────────────────────
     def push(self, candle: Candle) -> None:
-        """Append a newly-closed bar. Oldest evicts automatically."""
-        if not self._closed or self._closed[-1].utc_time < candle.utc_time:
-            self._closed.append(candle)
+        """
+        Append a newly-closed bar. Oldest evicts automatically.
+
+        Index ownership: LiveFeed assigns the monotone index before
+        dispatch. This method records it and asserts continuity. It does
+        NOT invent an index. A negative index or an index gap is a
+        wiring bug — logged at ERROR so it surfaces immediately.
+        """
+        if candle.symbol != self.symbol or candle.timeframe != self.tf:
+            raise ValueError(
+                f"push mismatch: got {candle.symbol}/{candle.timeframe} "
+                f"into {self.symbol}/{self.tf}"
+            )
+        if self._closed and candle.utc_time <= self._closed[-1].utc_time:
+            log.warning(
+                "push DROPPED bar %s %s utc=%s (last=%s) — "
+                "duplicate or out-of-order closed bar",
+                self.symbol, self.tf,
+                candle.utc_time, self._closed[-1].utc_time,
+            )
+            return
+
+        if candle.index < 0:
+            log.error(
+                "push: negative index for %s %s (utc=%s) — feed did not "
+                "assign an index. Dropping.",
+                self.symbol, self.tf, candle.utc_time,
+            )
+            return
+
+        if self._closed and candle.index != self._closed[-1].index + 1:
+            log.error(
+                "push: index gap  %s %s  prev=%d  got=%d  "
+                "(feed re-seeded mid-run? reconcile happened?)",
+                self.symbol, self.tf, self._closed[-1].index, candle.index,
+            )
+
+        self._closed.append(candle)
 
     def seed(self, bars: Iterable[Candle]) -> None:
         """Replace closed history, keeping the last `depth` bars."""
@@ -136,10 +191,16 @@ class Window:
 
     # ── reads (with no-lookahead as_of) ──────────────────────────
     def bars(self, *, as_of: datetime | None = None) -> tuple[Candle, ...]:
-        """Immutable view. With as_of, only bars closed at or before as_of."""
+        """
+        Immutable view. With as_of, only bars closed at or before as_of.
+
+        _closed is sorted by utc_time, so this is O(log n) + slice copy.
+        """
         if as_of is None:
             return tuple(self._closed)
-        return tuple(c for c in self._closed if c.utc_time <= as_of)
+        as_list = list(self._closed)            # sorted — see invariant
+        i = bisect.bisect_right(as_list, as_of, key=lambda c: c.utc_time)
+        return tuple(as_list[:i])
 
     def closed(self, *, as_of: datetime | None = None) -> list[Candle]:
         return list(self.bars(as_of=as_of))
@@ -174,6 +235,11 @@ class Window:
     def reconcile_with(self, authoritative: list[Candle]) -> ReconcileReport:
         """
         Compare closed bars against authoritative history. Authoritative wins.
+
+        Note: authoritative candles carry their own 0..N-1 indices from the
+        fetch. After reconcile, _closed may be reindexed relative to the
+        current _closed tail so the sequence stays monotone across the
+        backfill→live boundary.
         """
         report = ReconcileReport(symbol=self.symbol, tf=self.tf)
         by_close = {c.utc_time: c for c in authoritative}

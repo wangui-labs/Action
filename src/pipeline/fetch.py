@@ -13,6 +13,15 @@ Everything that reads bars from MT5: historical (Fetcher) and live (LiveFeed).
 Fetcher never imports Connection or MarketWatch. LiveFeed takes a Connection
 as an argument to attach(); it does not own one.
 
+Index contract
+--------------
+Every closed bar has a monotone index per (symbol, tf), assigned when the
+bar is first observed:
+    • Backfill assigns 0..N-1 (Fetcher._fetch_df).
+    • LiveFeed is seeded with the last backfilled index per (symbol, tf)
+      and assigns the next one for each new closed bar.
+    • Window.push records the assigned index and asserts continuity.
+
 Logging: src/logs/pipeline.log + stderr, configured by src/pipeline/__init__.py.
 """
 from __future__ import annotations
@@ -20,6 +29,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -120,6 +130,9 @@ class Fetcher:
         df["unix_time"] = df["time"].astype("int64")
         df = (df[["unix_time","open","high","low","close","tick_volume"]]
                 .sort_values("unix_time").reset_index(drop=True))
+        # Backfill assigns 0..N-1. The Window.slice from reconcile will
+        # keep the last `depth` of these; LiveFeed is seeded from the last
+        # index in _closed at bootstrap time.
         df.insert(0, "index", df.index)
         return df
 
@@ -141,14 +154,17 @@ class Fetcher:
         ]
 
     def _ensure_symbol(self, mt5, symbol: str) -> None:
+        # Select first — symbol_info() returns None for symbols not in Market Watch,
+        # even if they exist on the account. symbol_select is idempotent.
+        if not mt5.symbol_select(symbol, True):
+            log.error("symbol_select failed  symbol=%s  last_error=%s",
+                    symbol, mt5.last_error())
+            raise FetchError(f"MT5 could not select {symbol}: {mt5.last_error()}")
+
         info = mt5.symbol_info(symbol)
         if info is None:
-            log.error("symbol not found  symbol=%s", symbol)
+            log.error("symbol not found after select  symbol=%s", symbol)
             raise FetchError(f"Symbol {symbol!r} not found — case-sensitive.")
-        if not info.visible and not mt5.symbol_select(symbol, True):
-            log.error("symbol_select failed  symbol=%s  last_error=%s",
-                      symbol, mt5.last_error())
-            raise FetchError(f"MT5 could not add {symbol}: {mt5.last_error()}")
 
     def _prime_history(self, mt5, symbol: str, tf: str) -> None:
         n = (self.months * 30 * 24 * 60) // TF_MINUTES[tf] + 5_000
@@ -166,7 +182,22 @@ class Fetcher:
 class LiveFeed:
     """
     Polls MT5 for the last *closed* bar of each subscription and pushes it
-    to the subscriber callback. Dedupes by unix_time per (symbol, tf).
+    to every subscriber for that (symbol, tf).
+
+    Index contract
+    --------------
+    LiveFeed owns the monotone index counter per (symbol, tf):
+
+        seed_index(sym, tf, last_backfill_index)   # call once at bootstrap
+        → next live bar gets last_backfill_index + 1
+        → the one after gets last_backfill_index + 2, etc.
+
+    _bar_from still returns Candle(index=-1). The counter is authoritative;
+    it is stamped onto every dispatched candle before callbacks fire.
+
+    Dedupe: by unix_time per (symbol, tf). One dispatch per new closed bar.
+    Fan-out: every subscriber registered for the (symbol, tf) receives the
+    same candle exactly once (grouped by key, not iterated flat).
     """
 
     def __init__(self, fetcher: Fetcher, poll_interval_s: float = 1.0):
@@ -174,10 +205,26 @@ class LiveFeed:
         self.poll_interval_s = poll_interval_s
         self._conv = fetcher._conv
         self._last_unix: dict[tuple[str, str], int] = {}
+        self._next_index: dict[tuple[str, str], int] = {}
         self._subs: list[tuple[str, str, Callable[[Candle], None]]] = []
         self._last_poll_ts = 0.0
         self._attached = False
 
+    # ── index seeding ────────────────────────────────────────
+    def seed_index(self, symbol: str, tf: str, last_index: int) -> None:
+        """
+        Tell the feed the index of the last backfilled bar for (symbol, tf).
+        The next live bar for this key gets last_index + 1.
+        """
+        self._next_index[(symbol, tf)] = last_index + 1
+        log.info("seed_index   symbol=%s  tf=%-3s  next_index=%d",
+                 symbol, tf, last_index + 1)
+
+    def next_index_for(self, symbol: str, tf: str) -> int | None:
+        """Read the counter (None if not seeded). Useful for diagnostics."""
+        return self._next_index.get((symbol, tf))
+
+    # ── seeding history ─────────────────────────────────────
     def seed(self, window, symbol: str, tf: str,
              raw: dict[str, list[Candle]] | None = None) -> None:
         if raw is None:
@@ -186,6 +233,7 @@ class LiveFeed:
         window.seed([c for c in bars if c.timeframe == tf])
         if bars:
             self._last_unix[(symbol, tf)] = bars[-1].unix_time
+            self.seed_index(symbol, tf, bars[-1].index)
             log.info("seed         symbol=%s  tf=%-3s  bars=%d  last_unix=%d",
                      symbol, tf, len(bars), bars[-1].unix_time)
 
@@ -194,6 +242,7 @@ class LiveFeed:
         for (sym, tf), window in windows.items():
             self.seed(window, sym, tf, raw=raw)
 
+    # ── subscription ────────────────────────────────────────
     def subscribe(self, symbol: str, tf: str,
                   on_bar: Callable[[Candle], None]) -> None:
         self._subs.append((symbol, tf, on_bar))
@@ -201,36 +250,65 @@ class LiveFeed:
                  symbol, tf, len(self._subs))
 
     def attach(self, conn) -> None:
+        """
+        Register poll_once with Connection. Connection.on_tick invokes
+        fn(symbol, tick_dict); poll_once ignores both — wrap to match.
+        """
         if self._attached:
             return
-        conn.on_tick(self.poll_once)
+        conn.on_tick(lambda _sym, _tick: self.poll_once())
         self._attached = True
         log.info("attach       conn.on_tick(poll_once)  subscriptions=%d",
                  len(self._subs))
 
+    # ── polling ─────────────────────────────────────────────
     def poll_once(self, force: bool = False) -> None:
         import MetaTrader5 as mt5
         now = time.time()
         if not force and (now - self._last_poll_ts) < self.poll_interval_s:
             return
         self._last_poll_ts = now
-        for symbol, tf, on_bar in self._subs:
+
+        # Group subscriptions by (symbol, tf) so all callbacks for a bar
+        # see the same candle exactly once.
+        by_key: dict[tuple[str, str], list] = {}
+        for symbol, tf, cb in self._subs:
+            by_key.setdefault((symbol, tf), []).append(cb)
+
+        for (symbol, tf), callbacks in by_key.items():
             rates = mt5.copy_rates_from_pos(
                 symbol, getattr(mt5, MT5_TIMEFRAME[tf]), 0, 2)
             if rates is None or len(rates) < 2:
                 log.debug("poll skip    symbol=%s  tf=%-3s  (no closed bar yet)",
                           symbol, tf)
                 continue
-            r = rates[-2]
+            r = rates[-2]                       # last CLOSED bar
             unix = int(r["time"])
-            key = (symbol, tf)
-            if self._last_unix.get(key, 0) >= unix:
+            if self._last_unix.get((symbol, tf), 0) >= unix:
                 continue
-            self._last_unix[key] = unix
+            self._last_unix[(symbol, tf)] = unix
+
+            # ── assign the monotone index from the counter ──
+            next_idx = self._next_index.get((symbol, tf))
+            if next_idx is None:
+                log.error(
+                    "poll_once: no seed_index for %s %s — skipping live bar. "
+                    "Call feed.seed_index() at bootstrap.", symbol, tf,
+                )
+                continue
+            self._next_index[(symbol, tf)] = next_idx + 1
+
             candle = self._bar_from(r, symbol, tf)
-            log.info("live bar     symbol=%s  tf=%-3s  close=%.5f  unix=%d",
-                     symbol, tf, candle.close, unix)
-            on_bar(candle)
+            candle = replace(candle, index=next_idx)
+
+            log.info("live bar     symbol=%s  tf=%-3s  index=%d  close=%.5f  unix=%d",
+                     symbol, tf, next_idx, candle.close, unix)
+
+            for cb in callbacks:
+                try:
+                    cb(candle)
+                except Exception:
+                    log.exception("[feed] callback failed for %s %s", symbol, tf)
 
     def _bar_from(self, r, symbol: str, tf: str) -> Candle:
         unix = int(r["time"])
@@ -241,3 +319,6 @@ class LiveFeed:
             open=float(r["open"]), high=float(r["high"]),
             low=float(r["low"]),  close=float(r["close"]),
             tick_volume=int(r["tick_volume"]), source_indices=())
+
+
+__all__ = ["Fetcher", "LiveFeed", "FetchError"]

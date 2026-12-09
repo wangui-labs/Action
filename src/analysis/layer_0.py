@@ -1,100 +1,113 @@
-# src/analysis/flow_0.py
+# src/analysis/layer_0.py
 """
-Flow 0 — bar labels + swing structure.
+Layer 0 — the shot caller.
 
-Thin stub. The fractal logic lives in src/logic/fractals.py.
-This file just combines:
-  - BearBullClassifier  → bar direction / streak / one_sided
-  - fractals.analyze    → nodes + pairs (already labeled HH/HL/LH/LL)
+The ONLY stateful, impure module in the pipeline.
+Owns per-(symbol, tf) FractalState and LegState. On each step:
+    1. receives snap: {tf: [closed bars ≤ as_of]} for the dirty TFs only
+    2. runs analyze_full per TF
+    3. step_fractals → tier 1/2 payloads
+    4. step_legs     → tier 3 payloads
+    5. publishes each payload as an Event on the bus
 
-    from src.analysis.flow_0 import label_bars
-    flow = label_bars(window.bars())
-
-    flow.bars      # list[LabeledBar]
-    flow.nodes     # list[FractalNode]
-    flow.pairs     # list[SwingPair]
+No detection logic. No leg logic. No window reads. Just orchestration + I/O.
 """
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from datetime import datetime
+from typing import TYPE_CHECKING
 
-from src.data_structures import Candle
-from src.logic.bear_bull import BearBull, BearBullClassifier, Direction
-from src.logic.fractals import (
-    FractalNode, SwingPair, SwingCompare,
-    analyze as analyze_fractals,
-)
+from src.data_structures.structures import Candle
+from src.logic.fractals import analyze_full, step_fractals, FractalState
+from src.logic.legs import LegState, step_legs
+from src.analysis import structures as s
+from src.pipeline.settings import TF_MINUTES
+
+if TYPE_CHECKING:
+    from src.analysis.events import Event, EventBus
+
 
 log = logging.getLogger(__name__)
 
 
-@dataclass(frozen=True, slots=True)
-class LabeledBar:
-    candle: Candle
-    direction: Direction
-    streak: int
-    is_one_sided: bool
-    swing: Optional[str] = None              # "swing_high" | "swing_low"
-    swing_compare: Optional[SwingCompare] = None
+class Layer0:
+    """Per-feed orchestrator. Holds reducer state, publishes events."""
 
+    def __init__(self, bus: "EventBus"):
+        self.bus = bus
+        self._f_states: dict[tuple[str, str], FractalState] = {}
+        self._l_states: dict[tuple[str, str], LegState]     = {}
 
-@dataclass
-class FlowResult:
-    bars: list[LabeledBar] = field(default_factory=list)
-    nodes: list[FractalNode] = field(default_factory=list)
-    pairs: list[SwingPair] = field(default_factory=list)
+    # ── main loop ────────────────────────────────────────────
+    def step(self, symbol: str, as_of: datetime,
+             snap: dict[str, tuple[Candle, ...]]) -> None:
+        """
+        One pass at `as_of`, over ONLY the dirty TFs in `snap`.
 
+        snap = {tf: [closed bars ≤ as_of]} produced by
+        DataLayer.snapshot(symbol, as_of=as_of, tfs=dirty).
+        TFs not in snap are not evaluated — no stale re-scan.
+        """
+        for tf, bars in snap.items():
+            if len(bars) < 3:
+                continue
 
-class Flow0:
-    """Bar labels + fractal structure. Stateless."""
+            result = analyze_full(bars, verbose=False)
+            key = (symbol, tf)
 
-    def __init__(self, one_sided_threshold: int = 4):
-        self.classifier = BearBullClassifier(
-            one_sided_threshold=one_sided_threshold
-        )
+            # ── fractals (tier 1 + 2) ───────────────────────
+            f_state = self._f_states.get(key, FractalState())
+            f_state, f_payloads = step_fractals(f_state, result)
+            self._f_states[key] = f_state
+            for p in f_payloads:
+                kind = self._kind_for(p)
+                if kind:
+                    self._publish(kind, as_of, symbol, tf, p)
 
-    def run(self, candles: Sequence[Candle], *,
-            log_events: bool = False) -> FlowResult:
-        candles = list(candles)
-        if not candles:
-            return FlowResult()
+            # ── legs (tier 3) ───────────────────────────────
+            l_state = self._l_states.get(key, LegState())
+            bar_seconds = TF_MINUTES[tf] * 60
+            l_state, l_payloads = step_legs(
+                l_state, list(result.compressed),
+                bars[-1].close, bars[-1].unix_time,
+                symbol=symbol, tf=tf, bar_seconds=bar_seconds,
+            )
+            self._l_states[key] = l_state
+            for p in l_payloads:
+                kind = self._kind_for(p)
+                if kind:
+                    self._publish(kind, as_of, symbol, tf, p)
 
-        # bar direction / streak
-        bb_list: list[BearBull] = self.classifier.classify_many(candles)
+    # ── payload → event kind ────────────────────────────────
+    @staticmethod
+    def _kind_for(payload) -> str | None:
+        if isinstance(payload, s.SwingDetectedPayload):
+            if payload.compare == "first":
+                return s.EventKind.FIRST_SWING_DETECTED.value
+            if payload.swing_type == "swing_high":
+                return s.EventKind.SWING_HIGH_CONFIRMED.value
+            return s.EventKind.SWING_LOW_CONFIRMED.value
+        if isinstance(payload, s.CompressedSwingPayload):
+            return s.EventKind.COMPRESSED_SWING_FORMED.value
+        if isinstance(payload, s.CandidateLegStartedPayload):
+            return s.EventKind.CANDIDATE_LEG_STARTED.value
+        if isinstance(payload, s.CandidateLegExtendedPayload):
+            return s.EventKind.CANDIDATE_LEG_EXTENDED.value
+        if isinstance(payload, s.EquilibriumProjectionPayload):
+            return s.EventKind.EQUILIBRIUM_PROJECTION.value
+        if isinstance(payload, s.LegConfirmedPayload):
+            return s.EventKind.LEG_CONFIRMED.value
+        if isinstance(payload, s.LegInvalidatedPayload):
+            return s.EventKind.LEG_INVALIDATED.value
+        return None
 
-        # fractal structure — one call
-        fract = analyze_fractals(candles)
-        swing_by_index = {n.index: n for n in fract.nodes}
-
-        # stitch together
-        bars: list[LabeledBar] = []
-        for c, bb in zip(candles, bb_list):
-            node = swing_by_index.get(c.index)
-            bars.append(LabeledBar(
-                candle=c,
-                direction=bb.direction,
-                streak=bb.streak,
-                is_one_sided=bb.is_one_sided,
-                swing=node.swing_type if node else None,
-                swing_compare=node.compare if node else None,
-            ))
-
-        if log_events:
-            log.info("FLOW0  bars=%d  nodes=%d  pairs=%d",
-                     len(bars), len(fract.nodes), len(fract.pairs))
-
-        return FlowResult(bars=bars, nodes=fract.nodes, pairs=fract.pairs)
-
-
-_DEFAULT_FLOW = Flow0()
-
-
-def label_bars(candles: Sequence[Candle], *,
-               log_events: bool = False) -> FlowResult:
-    """One-line API."""
-    return _DEFAULT_FLOW.run(candles, log_events=log_events)
-
-
-__all__ = ["Flow0", "FlowResult", "LabeledBar", "label_bars"]
+    # ── plumbing ─────────────────────────────────────────────
+    def _publish(self, kind: str, as_of: datetime,
+                 symbol: str, tf: str, payload) -> None:
+        from src.analysis.events import Event
+        self.bus.publish(Event(
+            kind=kind, symbol=symbol, tf=tf,
+            unix=int(as_of.timestamp()),
+            payload=payload, trace_id="",
+        ))
