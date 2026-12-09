@@ -844,7 +844,7 @@ class LegTracker:
             leg_size=leg.leg_size, duration_bars=leg.duration_bars,
             confirmation_bars=self._bar_distance(leg.end_unix, unix),
             started_at_unix=leg.started_at_unix,
-            #confirmed_at_unix=unix,
+            
             trace_id=ev.trace_id,
         )
         self._publish("LegConfirmed", ev, confirmed)
