@@ -100,6 +100,8 @@ class Layer0:
             return s.EventKind.LEG_CONFIRMED.value
         if isinstance(payload, s.LegInvalidatedPayload):
             return s.EventKind.LEG_INVALIDATED.value
+        if isinstance(payload, s.LegClassifiedPayload):
+            return s.EventKind.LEG_CLASSIFIED.value
         return None
 
     # ── plumbing ─────────────────────────────────────────────
