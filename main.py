@@ -1,8 +1,15 @@
 # main.py
+"""
+Entry point. Thin orchestrator — wiring lives in the modules it calls.
+
+    Connection → MarketWatch → bootstrap → Analysis → catch_up → wire → run
+"""
+from log import setup_logging
+setup_logging()
+
 import logging
 import threading
 import time
-from pathlib import Path
 
 from src.interface.connection import Connection
 from src.interface.marketwatch import MarketWatch
@@ -13,25 +20,13 @@ from src.interface.order import Order
 from src.pipeline.access import bootstrap, wire_analysis_arrival
 from src.pipeline.window import DEPTH_BY_TF, validate
 from src.analysis.analysis import Analysis, MIN_BARS_BY_TF
-from src.analysis.printer import EventPrinter
+from src.analysis.printer import wire_printers
+from src.analysis.safe import SafeAnalysis
 from src.logic.m_average import DEFAULT_PER_TF_CONFIG
 from src.worker.stop_loss import start as start_stop_loss
 
 
 log = logging.getLogger(__name__)
-
-
-class _SafeAnalysis:
-    """Wraps Analysis so an exception in on_time is logged, not fatal."""
-    def __init__(self, analysis: Analysis):
-        self._a = analysis
-
-    def on_time(self, symbol: str, as_of, tfs) -> None:
-        try:
-            self._a.on_time(symbol, as_of, tfs)
-        except Exception:
-            log.exception("analysis.on_time failed  symbol=%s  tfs=%s",
-                          symbol, sorted(tfs))
 
 
 # ── Stage 0 — config sanity ─────────────────────────────────
@@ -57,7 +52,7 @@ pos   = Position()
 order = Order()
 
 
-# ── Stage 3 — data ingest (no live attach yet) ──────────────
+# ── Stage 3 — data ingest ───────────────────────────────────
 layer = bootstrap(
     conn, mw,
     symbols=SYMBOLS,
@@ -67,30 +62,21 @@ layer = bootstrap(
 )
 
 
-# ── Stage 4 — analysis (NO printer during catch-up) ─────────
-analysis = Analysis(layer)                 # no listeners
+# ── Stage 4 — analysis (silent during catch-up) ─────────────
+analysis = Analysis(layer)
 analysis.warm_up(strict=False)
 
-# ── Stage 4b — catch-up: replay history, write to log.log ───
-LOG_PATH = Path(__file__).resolve().parent / "src" / "analysis" / "log.log"
-log.info("=== catch_up starting (max 500 bars/TF) ===")
+log.info("=== catch_up starting (FULL window, no gate) ===")
 t0 = time.time()
-n_events = analysis.catch_up(max_bars=500)
-elapsed = time.time() - t0
+n_events = analysis.catch_up()
 log.info("=== catch_up done  events=%d  elapsed=%.2fs ===",
-         n_events, elapsed)
+         n_events, time.time() - t0)
 
-# Dump catch-up events to log.log (does not print to terminal)
-EventPrinter.from_events(analysis.bus.replay(), path=LOG_PATH)
-log.info("catch-up events dumped to %s", LOG_PATH)
-
-# NOW attach the live printer — live events append to the same file
-EventPrinter(analysis.bus, path=LOG_PATH)
-log.info("printer attached — live events will append to %s", LOG_PATH)
+wire_printers(analysis.bus, dump_catchup=True)
 
 
 # ── Stage 5 — wire live + attach feed ───────────────────────
-safe = _SafeAnalysis(analysis)
+safe = SafeAnalysis(analysis)
 wire_analysis_arrival(layer, safe)
 layer.feed.attach(conn)
 log.info("feed attached    subscriptions=%d", len(layer.windows))
@@ -104,7 +90,7 @@ conn.on_tick(acc.print_status)
 
 # ── Stage 7 — workers ───────────────────────────────────────
 stop = threading.Event()
-sl = start_stop_loss(mw, stop)
+start_stop_loss(mw, stop)
 
 
 # ── Stage 8 — run ───────────────────────────────────────────
