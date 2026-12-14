@@ -61,6 +61,7 @@ class EventPrinter:
         "CompressedSwingFormed", "CompressedSwingRetired",
         "CandidateLegStarted", "CandidateLegExtended",
         "EquilibriumProjectionUpdated", "LegConfirmed", "LegInvalidated",
+        "LegClassified",
     )
 
     def __init__(self, bus: EventBus, *,
@@ -134,6 +135,8 @@ class EventPrinter:
             lines.append(f"  equilibrium   : {p.equilibrium:.5f}")
             lines.append(f"  leg_size      : {p.leg_size:.5f}")
             lines.append(f"  duration_bars : {p.duration_bars}")
+            lines.append(f"  current_price : {p.current_price:.5f}")
+            lines.append(f"  zone          : {p.zone}  (r={p.retracement_pct:.4f})")
 
         elif ev.kind == "EquilibriumProjectionUpdated":
             arrow = "↓" if p.direction == "up" else "↑"
@@ -147,6 +150,7 @@ class EventPrinter:
                          f"(price must retrace {p.retrace_direction} to {p.equilibrium:.5f})")
             lines.append(f"  distance to eq: {p.distance_to_eq:.5f}  "
                          f"({p.distance_pct*100:.2f}% of leg)")
+            lines.append(f"  zone          : {p.zone}")
 
         elif ev.kind == "LegConfirmed":
             lines.append(f"  direction        : {p.direction}")
@@ -166,6 +170,19 @@ class EventPrinter:
             lines.append(f"  invalidated_at   : {p.invalidated_at_price:.5f}  "
                          f"(unix {p.invalidated_at_unix})")
             lines.append(f"  reason           : {p.reason}")
+
+        elif ev.kind == "LegClassified":
+            lines.append(f"  direction        : {p.direction}")
+            lines.append(f"  start_price      : {p.start_price:.5f}  (unix {p.start_unix})")
+            lines.append(f"  end_price        : {p.end_price:.5f}  (unix {p.end_unix})")
+            lines.append(f"  equilibrium      : {p.equilibrium:.5f}")
+            lines.append(f"  confirmed_at     : {p.confirmed_at_price:.5f}  (unix {p.confirmed_at_unix})")
+            lines.append(f"  outcome          : {p.outcome}")
+            lines.append(f"  outcome_at       : {p.outcome_at_price:.5f}  (unix {p.outcome_at_unix})")
+            lines.append(f"  outcome_reason   : {p.outcome_reason}")
+            lines.append(f"  new_extreme      : {p.new_extreme}")
+            lines.append(f"  bars_to_outcome  : {p.bars_to_outcome}")
+            lines.append(f"  final_zone       : {p.final_zone}")
 
         self._log.info("\n".join(lines))
 
