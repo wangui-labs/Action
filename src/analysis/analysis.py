@@ -3,14 +3,21 @@
 Analysis — the entry point.
 
 Responsibilities:
-    1. Warm up: verify every (symbol, tf) window is "working".
-    2. Catch up: replay history oldest → newest through Layer0.
+    1. Warm up: verify every (symbol, tf) window is "working" (live gate).
+    2. Catch up: replay FULL history oldest → newest through Layer0.
     3. Drive layer_0 on every closed-bar arrival (live).
     4. Own the EventBus and Layer0 instances.
 
 It does NOT contain analysis logic — that lives in layer_0 / fractals / legs.
 It does NOT print — that's a listener (printer.EventPrinter).
 It does NOT own the feed or windows — those come from bootstrap().
+
+Catch-up vs live:
+    • catch_up()   replays the FULL window. No MIN_BARS gate — engines see
+                   every bar from bar 3 onward. This is the "analyse all the
+                   bars" mode. O(n²) per TF — expect minutes on 6 months.
+    • on_time()    live path. Gated by MIN_BARS_BY_TF per TF so live analysis
+                   never runs on a freshly-filled window.
 """
 from __future__ import annotations
 
@@ -28,7 +35,7 @@ log = logging.getLogger(__name__)
 
 
 # ═══════════════════════════════════════════════════════════════════
-# WARMUP POLICY
+# WARMUP POLICY (live gate only — NOT applied during catch_up)
 # ═══════════════════════════════════════════════════════════════════
 
 MIN_BARS_BY_TF: dict[str, int] = {
@@ -71,7 +78,7 @@ class Analysis:
         for factory in (listeners or []):
             factory(self.bus)
 
-    # ── warmup ───────────────────────────────────────────────
+    # ── warmup (live health check) ───────────────────────────
     def warm_up(self, *, strict: bool = True) -> None:
         problems: list[str] = []
         now = datetime.now(timezone.utc)
@@ -100,7 +107,7 @@ class Analysis:
             raise WarmupError(msg)
         log.warning(msg)
 
-    # ── readiness ────────────────────────────────────────────
+    # ── readiness (live gate) ────────────────────────────────
     def _ready_tfs(self, symbol: str) -> set[str]:
         ready: set[str] = set()
         for (sym, tf), w in self.layer.windows.items():
@@ -123,32 +130,34 @@ class Analysis:
                   symbol, as_of.isoformat(), sorted(tfs))
         self.layer_0.step(symbol, as_of, snap)
 
-    # ── catch-up: replay history oldest → newest ─────────────
-    def catch_up(self, *, max_bars: int | None = 500) -> int:
+    # ── catch-up: replay FULL history oldest → newest ────────
+    def catch_up(self) -> int:
         """
-        Replay each TF's window through Layer0, oldest → newest, in
-        sequential time order (not by timeframe).
+        Replay each TF's FULL window through Layer0, oldest → newest,
+        in sequential time order (not by timeframe).
 
-        The cursor starts at the *earliest* bar where ANY TF has
-        MIN_BARS_BY_TF bars. As the cursor advances, each TF joins when
-        its own window reaches MIN_BARS_BY_TF (Interpretation B).
+        NO GATE — engines see every bar from bar 3 onward.
+        Every swing, every leg, every classification across the entire
+        window is emitted. This is the "analyse all the bars" mode.
 
-        max_bars caps the replay per TF (default 500). Events go to the bus;
-        attach printer *after* catch_up to keep the terminal clean and dump
-        the historical events to log.log via EventPrinter.from_events(...).
+        Cost: O(n²) per TF — analyze_full re-runs on the growing slice
+        each cursor step. Expect 5–15 minutes on first run for a 6-month
+        window across 6 TFs. Acceptable as a one-time startup cost.
+
+        Events go to the bus; attach printer *after* catch_up to keep
+        the terminal clean and dump historical events to log.log and
+        legs.log via wire_printers(..., dump_catchup=True).
 
         Returns the number of events published.
         """
-        # 1. Build per-TF bar slices (capped) and the timestamp index.
+        # 1. Build per-TF full-window slices and the timestamp index.
         #    slices[(sym, tf)] = bars sorted ascending
         #    closes_by_sym[sym] = sorted list of (utc_time, tf)
         slices: dict[tuple[str, str], tuple] = {}
         closes_by_sym: dict[str, list[tuple[datetime, str]]] = defaultdict(list)
 
         for (sym, tf), w in self.layer.windows.items():
-            bars = w.bars()
-            if max_bars is not None:
-                bars = bars[-max_bars:]
+            bars = w.bars()                # FULL window — no cap
             if len(bars) < 3:
                 continue
             slices[(sym, tf)] = bars
@@ -178,17 +187,14 @@ class Analysis:
                     dirty.add(entries[i][1])
                     i += 1
 
-                # For each dirty TF, snapshot up to t from its slice,
-                # gated by MIN_BARS_BY_TF (per-TF join, interpretation B).
+                # For each dirty TF, snapshot up to t from its slice.
+                # NO GATE — any TF with ≥ 3 bars up to t is analysed.
                 snap: dict[str, tuple] = {}
                 for tf in dirty:
                     bars = slices[(sym, tf)]
-                    # bisect for ≤ t (bars sorted ascending by utc_time)
-                    j = bisect.bisect_right(
-                        bars, t, key=lambda c: c.utc_time
-                    )
+                    j = bisect.bisect_right(bars, t, key=lambda c: c.utc_time)
                     up_to = bars[:j]
-                    if len(up_to) >= MIN_BARS_BY_TF.get(tf, 3):
+                    if len(up_to) >= 3:
                         snap[tf] = up_to
 
                 if not snap:
