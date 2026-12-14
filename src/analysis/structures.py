@@ -22,6 +22,7 @@ class EventKind(str, Enum):
     EQUILIBRIUM_PROJECTION   = "EquilibriumProjectionUpdated"
     LEG_CONFIRMED            = "LegConfirmed"
     LEG_INVALIDATED          = "LegInvalidated"
+    LEG_CLASSIFIED           = "LegClassified"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -78,6 +79,10 @@ class CandidateLegExtendedPayload:
     equilibrium: float
     leg_size: float
     duration_bars: int
+    # ── zone context (added) ────────────────────────────────
+    current_price: float
+    zone: str                  # discount | equilibrium | premium | beyond_b | beyond_a
+    retracement_pct: float     # r ∈ [0,1] at current_price
 
 
 @dataclass(frozen=True)
@@ -96,6 +101,8 @@ class EquilibriumProjectionPayload:
     distance_pct: float
     leg_unix_start: int
     leg_unix_end: int
+    # ── zone context (added) ────────────────────────────────
+    zone: str
 
 
 @dataclass(frozen=True)
@@ -128,3 +135,38 @@ class LegInvalidatedPayload:
     invalidated_at_price: float
     invalidated_at_unix: int
     reason: str
+
+
+@dataclass(frozen=True)
+class LegClassifiedPayload:
+    """
+    Emitted after a confirmed leg resolves — via A-break (reversal),
+    B-break (continuation), or supersession by a newer confirmation.
+    """
+    symbol: str
+    tf: str
+    direction: str
+    start_price: float          # A (origin)
+    end_price: float            # B (extreme)
+    start_unix: int
+    end_unix: int
+    confirmed_at_price: float
+    confirmed_at_unix: int
+    equilibrium: float
+
+    outcome: str                # continuation | reversal | neither
+    outcome_at_price: float
+    outcome_at_unix: int
+    outcome_reason: str         # b_broken_held | a_broken_held | superseded_by_new_confirmation
+    new_extreme: bool
+    bars_to_outcome: int
+    final_zone: str             # zone at outcome time
+
+
+__all__ = [
+    "EventKind",
+    "SwingDetectedPayload", "CompressedSwingPayload",
+    "CandidateLegStartedPayload", "CandidateLegExtendedPayload",
+    "EquilibriumProjectionPayload", "LegConfirmedPayload",
+    "LegInvalidatedPayload", "LegClassifiedPayload",
+]
