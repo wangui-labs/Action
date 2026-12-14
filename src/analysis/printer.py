@@ -1,18 +1,25 @@
 # src/analysis/printer.py
 """
-Event listeners that print to a FILE (src/analysis/log.log).
+Event listeners that print to FILES.
 
-Output only. No logic. No state beyond per-kind counters.
+Two printers, two files, two purposes:
 
-The printer attaches a dedicated FileHandler to logger "src.analysis.print"
-and sets propagate=False, so event output never reaches the terminal.
+    EventPrinter  → src/analysis/log.log   (every event — full audit trail)
+    LegsPrinter   → src/analysis/legs.log  (leg-only events — readable)
 
-Two construction modes:
+Both attach dedicated FileHandlers to their own loggers and set
+propagate=False, so event output never reaches the terminal.
+
+Construction modes:
     EventPrinter(bus)                  → subscribe to a live bus
-    EventPrinter.from_events(events)   → one-shot dump (used for catch-up)
+    EventPrinter.from_events(events)   → one-shot dump (catch-up)
 
-    from src.analysis.printer import EventPrinter
-    analysis = Analysis(layer, listeners=[EventPrinter])
+    LegsPrinter(bus)                   → subscribe to a live bus (leg kinds only)
+    LegsPrinter.from_events(events)    → one-shot dump (leg kinds only)
+
+Wiring:
+    from src.analysis.printer import wire_printers
+    wire_printers(analysis.bus, dump_catchup=True)
 """
 from __future__ import annotations
 
@@ -23,12 +30,21 @@ from src.analysis.events import Event, EventBus
 
 
 _DEFAULT_LOG_PATH = Path(__file__).resolve().parent / "log.log"
+_LEGS_LOG_PATH    = Path(__file__).resolve().parent / "legs.log"
+
 _PRINT_LOGGER = "src.analysis.print"
+_LEGS_LOGGER  = "src.analysis.legs"
+
+log = logging.getLogger(__name__)
 
 
-def _ensure_file_handler(path: Path) -> logging.Logger:
-    """Attach a FileHandler to logger 'src.analysis.print' (idempotent)."""
-    lg = logging.getLogger(_PRINT_LOGGER)
+# ═══════════════════════════════════════════════════════════════════
+# FILE HANDLERS
+# ═══════════════════════════════════════════════════════════════════
+
+def _ensure_file_handler(path: Path, logger_name: str) -> logging.Logger:
+    """Attach a FileHandler to `logger_name` (idempotent)."""
+    lg = logging.getLogger(logger_name)
     lg.setLevel(logging.INFO)
     lg.propagate = False                       # keep terminal clean
 
@@ -46,6 +62,15 @@ def _ensure_file_handler(path: Path) -> logging.Logger:
     lg.addHandler(fh)
     return lg
 
+
+def _ensure_legs_handler(path: Path) -> logging.Logger:
+    """Convenience — attaches the legs.log handler on the legs logger."""
+    return _ensure_file_handler(path, _LEGS_LOGGER)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# ALL-EVENTS PRINTER  (log.log)
+# ═══════════════════════════════════════════════════════════════════
 
 class EventPrinter:
     """
@@ -70,7 +95,7 @@ class EventPrinter:
         self.bus = bus
         self.max_per_kind = max_per_kind
         self._counts: dict[tuple[str, str, str], int] = {}
-        self._log = _ensure_file_handler(path or _DEFAULT_LOG_PATH)
+        self._log = _ensure_file_handler(path or _DEFAULT_LOG_PATH, _PRINT_LOGGER)
         for kind in self.KINDS:
             bus.subscribe(kind, self._on_event)
 
@@ -86,7 +111,7 @@ class EventPrinter:
         self.bus = None
         self.max_per_kind = None
         self._counts = {}
-        self._log = _ensure_file_handler(path or _DEFAULT_LOG_PATH)
+        self._log = _ensure_file_handler(path or _DEFAULT_LOG_PATH, _PRINT_LOGGER)
         for ev in events:
             self._on_event(ev)
         return self
@@ -100,6 +125,11 @@ class EventPrinter:
                 return
             self._counts[key] = count + 1
 
+        self._log.info(self._format(ev))
+
+    @staticmethod
+    def _format(ev: Event) -> str:
+        """Format an event into a multi-line block. Pure, no state."""
         p = ev.payload
         lines: list[str] = []
         lines.append(f"─── {ev.kind}  {ev.symbol} {ev.tf}  "
@@ -184,7 +214,92 @@ class EventPrinter:
             lines.append(f"  bars_to_outcome  : {p.bars_to_outcome}")
             lines.append(f"  final_zone       : {p.final_zone}")
 
-        self._log.info("\n".join(lines))
+        return "\n".join(lines)
 
 
-__all__ = ["EventPrinter"]
+# ═══════════════════════════════════════════════════════════════════
+# LEGS-ONLY PRINTER  (legs.log)
+# ═══════════════════════════════════════════════════════════════════
+
+class LegsPrinter:
+    """
+    Subscribes ONLY to leg-related event kinds and writes them to
+    src/analysis/legs.log.
+
+    Reuses EventPrinter._format for the format (single source of truth).
+    No swing/compressed-swing noise — pure leg activity.
+    """
+
+    KINDS = (
+        "CandidateLegStarted", "CandidateLegExtended",
+        "EquilibriumProjectionUpdated",
+        "LegConfirmed", "LegInvalidated", "LegClassified",
+    )
+
+    def __init__(self, bus: EventBus, *,
+                 max_per_kind: int | None = None,
+                 path: Path | None = None):
+        self.bus = bus
+        self.max_per_kind = max_per_kind
+        self._counts: dict[tuple[str, str, str], int] = {}
+        self._log = _ensure_legs_handler(path or _LEGS_LOG_PATH)
+        for kind in self.KINDS:
+            bus.subscribe(kind, self._on_event)
+
+    @classmethod
+    def from_events(cls, events: list[Event], *,
+                    path: Path | None = None) -> "LegsPrinter":
+        """One-shot dump of leg events only."""
+        self = cls.__new__(cls)
+        self.bus = None
+        self.max_per_kind = None
+        self._counts = {}
+        self._log = _ensure_legs_handler(path or _LEGS_LOG_PATH)
+        allowed = set(cls.KINDS)
+        for ev in events:
+            if ev.kind in allowed:
+                self._on_event(ev)
+        return self
+
+    def _on_event(self, ev: Event) -> None:
+        if self.max_per_kind is not None:
+            key = (ev.symbol, ev.tf, ev.kind)
+            count = self._counts.get(key, 0)
+            if count >= self.max_per_kind:
+                return
+            self._counts[key] = count + 1
+
+        self._log.info(EventPrinter._format(ev))
+
+
+# ═══════════════════════════════════════════════════════════════════
+# WIRING HELPER
+# ═══════════════════════════════════════════════════════════════════
+
+def wire_printers(bus: EventBus, *, dump_catchup: bool = True) -> None:
+    """
+    Attach both printers (log.log + legs.log).
+
+    If dump_catchup=True, first dumps everything currently on the bus
+    (typically the catch-up events from analysis.catch_up) to both files.
+    Live events then append to the same files.
+
+    Idempotent — _ensure_file_handler returns the existing handler if one
+    already points at the file.
+    """
+    _ensure_file_handler(_DEFAULT_LOG_PATH, _PRINT_LOGGER)
+    _ensure_legs_handler(_LEGS_LOG_PATH)
+
+    if dump_catchup:
+        events = bus.replay()
+        EventPrinter.from_events(events, path=_DEFAULT_LOG_PATH)
+        LegsPrinter.from_events(events, path=_LEGS_LOG_PATH)
+        log.info("catch-up events dumped  all=%s  legs=%s",
+                 _DEFAULT_LOG_PATH, _LEGS_LOG_PATH)
+
+    EventPrinter(bus, path=_DEFAULT_LOG_PATH)
+    LegsPrinter(bus, path=_LEGS_LOG_PATH)
+    log.info("printers attached — live events will append")
+
+
+__all__ = ["EventPrinter", "LegsPrinter", "wire_printers"]
