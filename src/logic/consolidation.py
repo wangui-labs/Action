@@ -743,3 +743,55 @@ __all__ = [
     "DEFAULT_EXIT_HOLD_BARS",
     "DEFAULT_MAX_CANDIDATE_BARS",
 ]
+
+
+
+
+
+
+
+"""
+### Improvement Note — Consolidation Range Logic
+
+The consolidation tracker should be updated to make range detection more reliable and easier to review in the analysis file.
+
+**Example range:** price is between `0` and `100`.
+
+1. **Start counting after the swing is complete**
+   - Do not count the candle that creates the final swing point.
+   - If the range is completed at candle `20`, begin checking inside candles at candle `21`.
+
+2. **Count candle bodies inside the range**
+   - A candle counts as inside when both its open and close are between `0` and `100`.
+   - Example: open `40`, close `60` = inside candle.
+
+3. **Track wick-outs separately**
+   - If the candle body is inside but its wick goes outside the range, keep it as an inside candle and log a wick-out.
+   - Example: open `50`, close `70`, high `110` = inside candle with a wick above the range.
+   - A wick-out alone should not end the range.
+
+4. **Require two closes outside on the same side**
+   - A range exits upward only after two consecutive closes above `100`.
+   - A range exits downward only after two consecutive closes below `0`.
+   - Example: close `105`, then close `112` = confirmed upward exit.
+   - Example: close `105`, then close `-5` = not a confirmed exit; reset the outside count because price switched sides.
+
+5. **Log the reason each range ends**
+   - `formed`: reached the required number of inside candles.
+   - `early_exit`: price closed outside the range twice in the same direction before the range formed.
+   - `stagnated`: too many candles passed without enough inside candles.
+   - `exited`: a confirmed range closed outside twice in the same direction.
+
+6. **Keep the log easy to check**
+   - For every event, record:
+     - range low and high;
+     - swing/anchor candle index;
+     - event candle index;
+     - number of inside candles;
+     - wick-out count;
+     - outside-close count and direction;
+     - exit direction or failure reason.
+
+This will make it easier to compare the tracker output against the analysis data and understand exactly why each consolidation was formed, rejected, failed, or exited.
+
+"""
