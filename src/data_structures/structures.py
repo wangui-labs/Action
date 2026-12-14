@@ -42,6 +42,44 @@ def equilibrium_price(start: float, end: float) -> float:
     return (start + end) / 2.0
 
 
+def retracement_pct(price: float, a_price: float, b_price: float) -> float:
+    """
+    Retracement percentage r ∈ [0, 1].
+
+    A is the 100% end (origin), B is the 0% end (extreme).
+    r = 0 at B, r = 1 at A. Works for both up and down legs.
+
+    r < 0  → price is beyond B (extension)
+    r > 1  → price is beyond A (origin broken)
+    """
+    span = a_price - b_price
+    if span == 0:
+        return 0.5
+    return (price - b_price) / span
+
+
+def zone_for_leg(price: float, a_price: float, b_price: float) -> str:
+    """
+    Classify price into one of five zones relative to the leg A→B.
+
+        beyond_b      r < 0            price beyond the extreme (extension)
+        discount      0 ≤ r < 0.49     between B and eq
+        equilibrium   0.49 ≤ r ≤ 0.51  at the 50% midpoint
+        premium       0.51 < r ≤ 1.0   between eq and A
+        beyond_a      r > 1.0          beyond origin (reversal territory)
+    """
+    r = retracement_pct(price, a_price, b_price)
+    if r < 0.0:
+        return "beyond_b"
+    if r < 0.49:
+        return "discount"
+    if r <= 0.51:
+        return "equilibrium"
+    if r <= 1.0:
+        return "premium"
+    return "beyond_a"
+
+
 # ═══════════════════════════════════════════════════════════════════
 # SWING TYPES
 # ═══════════════════════════════════════════════════════════════════
@@ -232,6 +270,11 @@ class CandidateLeg:
     price makes a new extreme in the leg's direction.
 
     Uses unix_time (not index) for start/end positions.
+
+    Classification fields (populated after confirmation, before classification):
+        confirmed_at_price   price when equilibrium was reached
+        confirmed_at_unix    unix when equilibrium was reached
+        pending_classification  True until the leg is classified
     """
     symbol: str
     tf: str
@@ -241,6 +284,10 @@ class CandidateLeg:
     end_price: float
     end_unix: int
     started_at_unix: int
+
+    confirmed_at_price:    float | None = None
+    confirmed_at_unix:     int   | None = None
+    pending_classification: bool         = False
 
     @property
     def equilibrium(self) -> float:
