@@ -1,59 +1,86 @@
 # src/logic/consolidation.py
 """
-Consolidation — forward-looking range tracker with ordered pair traversal.
+Consolidation — forward-looking range tracker.
 
-THE SPEC
-────────
-  A range is:
-    · a SwingPair from fractals.py whose low↔high width is within
-      [min_swing_pips, max_range_pips] for the given TF
-    · that gathers ≥ min_candles_inside body-inside bars BEFORE
-      breaking out (≥ exit_hold_bars consecutive closes outside)
+Uses SwingPair objects from fractals.py. SwingPair must provide:
 
-  Ranges are tried IN ORDER from the swing list:
-    pair a-b → pair b-c → pair c-d → pair d-e → …
-  When a pair fails (width out of bounds / early exit / stagnation),
-  the cursor advances by ONE and the next pair is tried.
-  No skipping. No overlap. Only one active range at a time.
+    pair.low_node
+    pair.high_node
+    pair.range_low
+    pair.range_high
+    pair.range_width
+    pair.anchor_node
+    pair.anchor_index
+    pair.anchor_unix
 
-FAILURE MODES
-─────────────
-  width_reject   : pair range_width not in [min, max] pips
-  early_exit     : ≥2 consecutive closes outside before 8 inside
-  stagnated      : ≥30 bars total without reaching 8 inside
+RULES
+─────
+1. Swing pairs are checked in their existing order:
+
+       a-b → b-c → c-d → d-e → ...
+
+2. A pair is rejected before candle analysis when its range is larger
+   than `max_range_pips`.
+
+       Example:
+           low = 80
+           high = 100
+           range = 20 pips
+           maximum = 60 pips
+
+           20 <= 60 → accepted and watched.
+           80 > 60  → width_reject; do not watch candles.
+
+3. After a pair is accepted, counting begins only after its anchor:
+
+       bar.index > pair.anchor_index
+       bar.unix_time > pair.anchor_unix
+
+4. A candle is inside when its full body is inside the range:
+
+       range_low <= min(open, close)
+       max(open, close) <= range_high
+
+5. The range forms after `min_candles_inside` inside candles.
+   Default: 8.
+
+6. A wick outside does not break the range if the candle body remains
+   inside. Wicks are recorded as side events.
+
+7. A breakout requires `exit_hold_bars` consecutive closes outside
+   the SAME side of the box. Default: 2.
+
+8. Only one range is active at a time. Newer swing pairs wait while
+   the active pair is being evaluated. When it fails or exits, the
+   cursor advances by one. The next pair begins on the next bar.
 
 EVENT KINDS
 ───────────
-  started   : a qualifying pair became a candidate range
-  formed    : candidate reached min_candles_inside body-inside bars
-  exited    : CONFIRMED range closed outside on ≥2 consecutive bars
-  failed    : candidate abandoned (early_exit or stagnated)
+pair_checked
+    A completed swing pair was screened:
+        accepted
+        width_reject
+        invalid_range
 
-LIFECYCLE
-─────────
-  IDLE ──(qualifying pair)──► CANDIDATE ──(8 inside)──► CONFIRMED
-    ▲                            │                        │
-    │                            │ (early exit             │ (2 closes outside)
-    │                            │  or stagnation)         │
-    │                            ▼                        ▼
-    └────────────────────────(failed)──────────────────(exited)
+started
+    An accepted pair became a candidate.
 
-THE RANGE IS THE PAIR
-─────────────────────
-  For a SwingPair(low=L, high=H):
-    range_low  = L.price  (the swing low)
-    range_high = H.price  (the swing high)
-    anchor     = max(L.index, H.index)   (the later of the two)
+formed
+    Candidate reached the required number of inside candles.
 
-  The candles that DEFINE the swing (from L to H, or H to L) are part
-  of the range. Counting `candles_inside` starts on the NEXT bar after
-  the anchor — the swing-identifying candles are already "inside" by
-  definition of the pair.
+failed
+    Candidate did not form:
+        early_exit
+        stagnated
+
+exited
+    Confirmed consolidation closed outside on the same side for the
+    required number of consecutive candles.
 """
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
 from src.data_structures import Candle
@@ -63,91 +90,108 @@ from src.logic.fractals import SwingPair
 log = logging.getLogger(__name__)
 
 
-# ── config defaults ──────────────────────────────────────────────
+# ── Configuration defaults ─────────────────────────────────────────
+DEFAULT_MAX_RANGE_PIPS = 60.0
 DEFAULT_MIN_CANDLES_INSIDE = 8
-DEFAULT_EXIT_HOLD_BARS      = 2
-DEFAULT_MAX_CANDIDATE_BARS  = 30
+DEFAULT_EXIT_HOLD_BARS = 2
+DEFAULT_MAX_CANDIDATE_BARS = 30
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Structured side-events for the debug log
+# Side-event records
 # ═══════════════════════════════════════════════════════════════════
 @dataclass(frozen=True, slots=True)
 class WickEvent:
-    """One wick-out: body inside, wick poked outside."""
-    index:      int
-    unix:       int
-    side:       str      # "above" | "below" | "both"
-    bar_high:   float
-    bar_low:    float
-    overshoot_above: float   # how far high exceeded range_high (0 if none)
-    overshoot_below: float   # how far low exceeded range_low (0 if none)
+    """A candle body stayed inside, but its wick crossed the range."""
+
+    index: int
+    unix: int
+    side: str  # "above" | "below" | "both"
+    bar_high: float
+    bar_low: float
+    overshoot_above: float
+    overshoot_below: float
 
 
 @dataclass(frozen=True, slots=True)
 class CloseEvent:
-    """One close-outside the range."""
-    index:      int
-    unix:       int
-    close:      float
-    side:       str      # "above" | "below"
-    overshoot:  float    # pips beyond the level
-    run_count:  int      # how many consecutive outside closes so far
+    """A candle closed outside the range."""
+
+    index: int
+    unix: int
+    close: float
+    side: str  # "above" | "below"
+    overshoot: float
+    run_count: int
 
 
 # ═══════════════════════════════════════════════════════════════════
-# ConsolidationRecord — the range state at one point in time
+# Active / terminal range record
 # ═══════════════════════════════════════════════════════════════════
 @dataclass(frozen=True, slots=True)
 class ConsolidationRecord:
+    """
+    State and event history for one accepted SwingPair.
+
+    `anchor_index` and `anchor_unix` come directly from the SwingPair.
+    The first candle that can be counted must be after both values.
+    """
+
     symbol: str
     tf: str
 
-    # ── the range ─────────────────────────────────────────────
-    range_low:   float
-    range_high:  float
-    range_pips:  float
+    # ── Pair identity ──────────────────────────────────────────
+    pair_index: int
+    pair_label: str
 
-    # ── the two swings that defined this range ───────────────
-    low_swing_index:  int   = -1
-    low_swing_unix:   int   = 0
-    low_swing_price:  float = 0.0
-    high_swing_index: int   = -1
-    high_swing_unix:  int   = 0
-    high_swing_price: float = 0.0
+    # ── Range box ──────────────────────────────────────────────
+    range_low: float
+    range_high: float
+    range_pips: float
 
-    # ── state machine ─────────────────────────────────────────
-    state: str = "candidate"    # "candidate" | "confirmed" | "exited" | "failed"
+    # ── Swings that created the range ───────────────────────────
+    low_swing_index: int
+    low_swing_unix: int
+    low_swing_price: float
+    high_swing_index: int
+    high_swing_unix: int
+    high_swing_price: float
 
-    # ── bar accounting ────────────────────────────────────────
-    candles_inside:      int = 0
-    wick_out_count:      int = 0
+    # ── Pair anchor: supplied by SwingPair ──────────────────────
+    anchor_index: int
+    anchor_unix: int
+
+    # ── Candidate start: first bar after anchor that started it ─
+    start_index: int
+    start_unix: int
+
+    # ── State ──────────────────────────────────────────────────
+    state: str = "candidate"  # candidate | confirmed | failed | exited
+
+    # ── Counts ─────────────────────────────────────────────────
+    candles_inside: int = 0
+    wick_out_count: int = 0
     candles_outside_run: int = 0
-    bars_since_start:    int = 0
+    outside_run_side: Optional[str] = None  # None | above | below
+    equilibrium_touches: int = 0
+    bars_since_start: int = 0
 
-    # ── anchors ───────────────────────────────────────────────
-    anchor_index: int = 0
-    anchor_unix:  int = 0
-    start_index:  int = 0
-    start_unix:   int = 0
-
-    # ── current position ──────────────────────────────────────
+    # ── Current location ───────────────────────────────────────
     last_price: float = 0.0
-    position:   float = 0.5
-    zone:       str   = "equilibrium"
+    position: float = 0.5
+    zone: str = "equilibrium"
 
-    # ── structured side-events (for debug log) ────────────────
-    wick_events:  tuple = ()
-    close_events: tuple = ()
+    # ── Detailed event history ─────────────────────────────────
+    wick_events: tuple[WickEvent, ...] = ()
+    close_events: tuple[CloseEvent, ...] = ()
 
-    # ── exit / fail info ──────────────────────────────────────
-    exit_index:     Optional[int]   = None
-    exit_unix:      Optional[int]   = None
-    exit_price:     Optional[float] = None
-    exit_direction: Optional[str]   = None    # "up" | "down"
-    fail_reason:    Optional[str]   = None    # "early_exit" | "stagnated"
+    # ── Terminal result ─────────────────────────────────────────
+    exit_index: Optional[int] = None
+    exit_unix: Optional[int] = None
+    exit_price: Optional[float] = None
+    exit_direction: Optional[str] = None  # up | down
+    fail_reason: Optional[str] = None  # early_exit | stagnated
 
-    # ── convenience ───────────────────────────────────────────
     @property
     def is_active(self) -> bool:
         return self.state in ("candidate", "confirmed")
@@ -157,119 +201,163 @@ class ConsolidationRecord:
         return self.state == "confirmed"
 
     @property
-    def is_exited(self) -> bool:
-        return self.state == "exited"
-
-    @property
     def is_failed(self) -> bool:
         return self.state == "failed"
 
     @property
-    def has_wick_outs(self) -> bool:
-        return self.wick_out_count > 0
+    def is_exited(self) -> bool:
+        return self.state == "exited"
 
     def describe(self) -> str:
-        """Compact one-line summary."""
-        base = (
-            f"[{self.range_low:.2f}..{self.range_high:.2f}] "
-            f"{self.range_pips:.1f}p state={self.state} "
-            f"inside={self.candles_inside} wicks={self.wick_out_count} "
-            f"pos={self.position:.2f}({self.zone})"
+        """One-line range summary."""
+        text = (
+            f"{self.pair_label} "
+            f"range=[{self.range_low:.2f}..{self.range_high:.2f}] "
+            f"size={self.range_pips:.1f}p "
+            f"state={self.state} "
+            f"inside={self.candles_inside} "
+            f"wicks={self.wick_out_count} "
+            f"eq_touches={self.equilibrium_touches} "
+            f"outside_run={self.candles_outside_run}"
         )
-        if self.state == "exited":
-            base += f" exit={self.exit_direction}@{self.exit_price:.2f}"
+
+        if self.outside_run_side is not None:
+            text += f"({self.outside_run_side})"
+
         if self.state == "failed":
-            base += f" fail={self.fail_reason}"
-        return base
+            text += f" fail={self.fail_reason}"
 
-    def describe_debug(self) -> str:
-        """Multi-line full story for the log."""
-        # Swings
-        swing_str = (
-            f"swing_low @{self.low_swing_price:.2f} (idx={self.low_swing_index}, "
-            f"unix={self.low_swing_unix})  ↔  "
-            f"swing_high @{self.high_swing_price:.2f} (idx={self.high_swing_index}, "
-            f"unix={self.high_swing_unix})"
-        )
-
-        # Wicks
-        if self.wick_events:
-            wick_lines = []
-            for w in self.wick_events:
-                bits = [f"idx={w.index}", f"unix={w.unix}", f"side={w.side}",
-                        f"H={w.bar_high:.2f}", f"L={w.bar_low:.2f}"]
-                if w.overshoot_above > 0:
-                    bits.append(f"+{w.overshoot_above:.2f}p above")
-                if w.overshoot_below > 0:
-                    bits.append(f"-{w.overshoot_below:.2f}p below")
-                wick_lines.append("  · " + "  ".join(bits))
-            wick_str = "\n    wicks:\n" + "\n".join(wick_lines)
-        else:
-            wick_str = "\n    wicks: none"
-
-        # Close events
-        if self.close_events:
-            close_lines = []
-            for c in self.close_events:
-                close_lines.append(
-                    f"  · idx={c.index}  unix={c.unix}  close={c.close:.2f}  "
-                    f"{c.side} by {c.overshoot:.2f}p  (run {c.run_count})"
-                )
-            close_str = "\n    closes:\n" + "\n".join(close_lines)
-        else:
-            close_str = "\n    closes: none"
-
-        # Exit / fail
         if self.state == "exited":
-            ending = (f"\n    exit: {self.exit_direction} @ {self.exit_price:.2f}  "
-                      f"(idx={self.exit_index}, unix={self.exit_unix})")
-        elif self.state == "failed":
-            ending = f"\n    failed: {self.fail_reason}"
-        else:
-            ending = ""
+            text += (
+                f" exit={self.exit_direction}"
+                f"@{self.exit_price:.2f}"
+                f"(unix={self.exit_unix})"
+            )
 
-        return (
-            f"\n    range : {self.range_low:.2f} → {self.range_high:.2f}  "
-            f"({self.range_pips:.1f}p)"
-            f"\n    swings: {swing_str}"
-            f"\n    state : {self.state}  "
-            f"inside={self.candles_inside}  wicks={self.wick_out_count}  "
-            f"bars={self.bars_since_start}  "
-            f"pos={self.position:.2f}({self.zone})"
-            f"{wick_str}{close_str}{ending}"
-        )
+        return text
 
 
 # ═══════════════════════════════════════════════════════════════════
-# ConsolidationEvent
+# Consolidation event
 # ═══════════════════════════════════════════════════════════════════
 @dataclass(frozen=True, slots=True)
 class ConsolidationEvent:
-    kind: str      # "started" | "formed" | "exited" | "failed"
-    record: ConsolidationRecord
+    """
+    Event emitted during swing screening or consolidation tracking.
+
+    `record` is populated for:
+        started, formed, failed, exited
+
+    `record` is None for:
+        pair_checked
+
+    This allows rejected pairs to be logged without pretending they
+    became active consolidation candidates.
+    """
+
+    kind: str  # pair_checked | started | formed | failed | exited
     at_index: int
-    at_unix:  int
+    at_unix: int
+
+    # Lifecycle event data.
+    record: Optional[ConsolidationRecord] = None
+
+    # Pair-screening event data.
+    pair_index: int = -1
+    pair_label: str = ""
+    range_low: Optional[float] = None
+    range_high: Optional[float] = None
+    range_pips: Optional[float] = None
+    anchor_index: Optional[int] = None
+    anchor_unix: Optional[int] = None
+    check_result: Optional[str] = None  # accepted | width_reject | invalid_range
+    reason: Optional[str] = None
 
     def describe(self) -> str:
-        return f"{self.kind}: {self.record.describe()}"
+        if self.kind == "pair_checked":
+            return (
+                f"pair_checked {self.pair_label} "
+                f"range=[{self.range_low:.2f}..{self.range_high:.2f}] "
+                f"size={self.range_pips:.1f}p "
+                f"anchor=(idx={self.anchor_index}, unix={self.anchor_unix}) "
+                f"result={self.check_result}"
+                + (f" reason={self.reason}" if self.reason else "")
+            )
+
+        if self.record is None:
+            return f"{self.kind}: no record"
+
+        return (
+            f"{self.kind} "
+            f"idx={self.at_index} unix={self.at_unix}: "
+            f"{self.record.describe()}"
+        )
+
+    def to_log_row(self) -> dict:
+        """
+        Flat data for a DataFrame, CSV, or analysis/replay log.
+        """
+        record = self.record
+
+        return {
+            "event_kind": self.kind,
+            "event_index": self.at_index,
+            "event_unix": self.at_unix,
+
+            "pair_index": record.pair_index if record else self.pair_index,
+            "pair_label": record.pair_label if record else self.pair_label,
+
+            "range_low": record.range_low if record else self.range_low,
+            "range_high": record.range_high if record else self.range_high,
+            "range_pips": record.range_pips if record else self.range_pips,
+
+            "anchor_index": record.anchor_index if record else self.anchor_index,
+            "anchor_unix": record.anchor_unix if record else self.anchor_unix,
+
+            "pair_check_result": self.check_result,
+            "event_reason": self.reason,
+
+            "state": record.state if record else None,
+            "start_index": record.start_index if record else None,
+            "start_unix": record.start_unix if record else None,
+
+            "candles_inside": record.candles_inside if record else 0,
+            "wick_out_count": record.wick_out_count if record else 0,
+            "equilibrium_touches": (
+                record.equilibrium_touches if record else 0
+            ),
+            "outside_close_run": (
+                record.candles_outside_run if record else 0
+            ),
+            "outside_run_side": (
+                record.outside_run_side if record else None
+            ),
+            "bars_since_start": record.bars_since_start if record else 0,
+
+            "exit_index": record.exit_index if record else None,
+            "exit_unix": record.exit_unix if record else None,
+            "exit_price": record.exit_price if record else None,
+            "exit_direction": record.exit_direction if record else None,
+            "fail_reason": record.fail_reason if record else None,
+        }
 
 
 # ═══════════════════════════════════════════════════════════════════
-# ConsolidationTracker
+# Consolidation tracker
 # ═══════════════════════════════════════════════════════════════════
 class ConsolidationTracker:
     """
-    Per-(symbol, tf) forward-looking range tracker with ordered
-    pair traversal.
+    Forward-looking consolidation tracker for one symbol/timeframe.
 
-    Feed every closed bar of this TF, along with the current
-    fractal.pairs list for this TF. The tracker:
+    Input:
+        on_bar(closed_bar, ordered_swing_pairs)
 
-      · picks qualifying pairs FROM THE SWING LIST, IN ORDER
-      · evaluates each one until it confirms or fails
-      · on failure, advances cursor by ONE and tries the next pair
-      · emits structured events for started/formed/exited/failed
-      · remembers every wick-out and every close-outside
+    Important behavior:
+        - Checks pairs in their existing order.
+        - Allows only one active pair/range at a time.
+        - Does not inspect later pairs while a range is active.
+        - Uses pair.anchor_index and pair.anchor_unix before counting.
+        - Begins next pair only on the bar after failure/exit.
     """
 
     def __init__(
@@ -278,34 +366,42 @@ class ConsolidationTracker:
         symbol: str,
         tf: str,
         pip_size: float = 1.0,
-        min_swing_pips: float = 60.0,
-        max_range_pips: float = 500.0,
+        max_range_pips: float = DEFAULT_MAX_RANGE_PIPS,
         min_candles_inside: int = DEFAULT_MIN_CANDLES_INSIDE,
         exit_hold_bars: int = DEFAULT_EXIT_HOLD_BARS,
         max_candidate_bars: int = DEFAULT_MAX_CANDIDATE_BARS,
     ):
+        if pip_size <= 0:
+            raise ValueError("pip_size must be greater than zero")
+        if max_range_pips <= 0:
+            raise ValueError("max_range_pips must be greater than zero")
+        if min_candles_inside <= 0:
+            raise ValueError("min_candles_inside must be greater than zero")
+        if exit_hold_bars <= 0:
+            raise ValueError("exit_hold_bars must be greater than zero")
+        if max_candidate_bars <= 0:
+            raise ValueError("max_candidate_bars must be greater than zero")
+
         self.symbol = symbol
         self.tf = tf
         self.pip_size = pip_size
-        self.min_swing_pips = min_swing_pips
         self.max_range_pips = max_range_pips
         self.min_candles_inside = min_candles_inside
         self.exit_hold_bars = exit_hold_bars
         self.max_candidate_bars = max_candidate_bars
 
-        # state
-        self._state: str = "IDLE"            # "IDLE" | "CANDIDATE" | "CONFIRMED"
+        self._state: str = "IDLE"
         self._active: Optional[ConsolidationRecord] = None
-        self._cursor: int = 0                # index into the pairs list
-        self._consumed_anchors: set[int] = set()
+        self._cursor: int = 0
 
-    # ── read-only ─────────────────────────────────────────────
+    # ── Read-only state ─────────────────────────────────────────
     @property
     def active_range(self) -> Optional[ConsolidationRecord]:
         return self._active
 
     @property
     def is_ranging(self) -> bool:
+        """True only when the active range has reached confirmed state."""
         return self._state == "CONFIRMED" and self._active is not None
 
     @property
@@ -314,10 +410,11 @@ class ConsolidationTracker:
 
     @property
     def cursor(self) -> int:
+        """The next ordered pair index to process."""
         return self._cursor
 
     # ══════════════════════════════════════════════════════════
-    # PUBLIC — one bar in, events out
+    # Public: one closed candle in, events out
     # ══════════════════════════════════════════════════════════
     def on_bar(
         self,
@@ -325,256 +422,276 @@ class ConsolidationTracker:
         pairs: Sequence[SwingPair],
     ) -> list[ConsolidationEvent]:
         """
-        Advance by one bar.
+        Process one closed candle.
 
-        Returns the events emitted THIS bar (usually empty).
+        If the active range fails or exits on this candle, the tracker
+        does not inspect the next pair until the next call / next bar.
         """
-        events: list[ConsolidationEvent] = []
-
         if self._state == "IDLE":
-            evt = self._try_start_next_pair(bar, pairs)
-            if evt is not None:
-                events.append(evt)
-            return events
+            return self._try_start_next_pair(bar, pairs)
 
         if self._state == "CANDIDATE":
-            evt = self._advance_candidate(bar)
-            if evt is not None:
-                events.append(evt)
-                # If the candidate failed, try the NEXT pair immediately
-                # on the same bar (this is the "no skipping" rule —
-                # the cursor advances one at a time, but we don't waste
-                # a bar waiting).
-                if evt.kind == "failed":
-                    evt2 = self._try_start_next_pair(bar, pairs)
-                    if evt2 is not None:
-                        events.append(evt2)
-            return events
+            event = self._advance_candidate(bar)
+            return [event] if event is not None else []
 
         if self._state == "CONFIRMED":
-            evt = self._advance_confirmed(bar)
-            if evt is not None:
-                events.append(evt)
-                # After exit, try the NEXT pair on the same bar
-                if evt.kind == "exited":
-                    evt2 = self._try_start_next_pair(bar, pairs)
-                    if evt2 is not None:
-                        events.append(evt2)
-            return events
+            event = self._advance_confirmed(bar)
+            return [event] if event is not None else []
 
-        return events
+        log.warning(
+            "Unknown consolidation state for %s %s: %s",
+            self.symbol,
+            self.tf,
+            self._state,
+        )
+        return []
 
     # ══════════════════════════════════════════════════════════
-    # IDLE → try the next pair at cursor
+    # IDLE: check pairs in order
     # ══════════════════════════════════════════════════════════
     def _try_start_next_pair(
         self,
         bar: Candle,
         pairs: Sequence[SwingPair],
-    ) -> Optional[ConsolidationEvent]:
+    ) -> list[ConsolidationEvent]:
         """
-        Scan forward from current cursor looking for the next
-        qualifying pair. Advance cursor past any pair that:
-          · is already consumed, OR
-          · has width outside [min_swing_pips, max_range_pips]
+        Check pairs beginning at the current cursor.
 
-        If a qualifying pair is found, start a candidate.
+        A pair cannot be screened until its anchor swing is in the past:
+
+            bar.index > pair.anchor_index
+            bar.unix_time > pair.anchor_unix
+
+        A width-rejected pair emits pair_checked, advances the cursor,
+        and receives no candle-level consolidation calculations.
+
+        The first accepted pair emits:
+            pair_checked
+            started
         """
+        events: list[ConsolidationEvent] = []
         pairs_list = list(pairs)
-        n = len(pairs_list)
 
-        while self._cursor < n:
-            pair = pairs_list[self._cursor]
-            anchor = max(pair.low_node.index, pair.high_node.index)
+        while self._cursor < len(pairs_list):
+            pair_index = self._cursor
+            pair = pairs_list[pair_index]
 
-            if anchor in self._consumed_anchors:
+            # Use the properties you added in SwingPair.
+            anchor_index = pair.anchor_index
+            anchor_unix = pair.anchor_unix
+
+            # Wait until the bar after the confirmed swing pair anchor.
+            # Do not reject or advance the cursor while waiting.
+            if bar.index <= anchor_index or bar.unix_time <= anchor_unix:
+                break
+
+            range_low = pair.range_low
+            range_high = pair.range_high
+            range_price = pair.range_width
+            range_pips = range_price / self.pip_size
+            pair_label = _pair_label(pair_index)
+
+            # A valid range must have a positive high-low distance.
+            if range_price <= 0:
+                events.append(
+                    self._pair_checked_event(
+                        bar=bar,
+                        pair_index=pair_index,
+                        pair_label=pair_label,
+                        range_low=range_low,
+                        range_high=range_high,
+                        range_pips=range_pips,
+                        anchor_index=anchor_index,
+                        anchor_unix=anchor_unix,
+                        check_result="invalid_range",
+                        reason="range_high_not_above_range_low",
+                    )
+                )
                 self._cursor += 1
                 continue
 
-            width_price = pair.range_high - pair.range_low
-            if width_price <= 0:
+            # Larger than the maximum allowed consolidation box.
+            # This pair never becomes a candidate.
+            if range_pips > self.max_range_pips:
+                events.append(
+                    self._pair_checked_event(
+                        bar=bar,
+                        pair_index=pair_index,
+                        pair_label=pair_label,
+                        range_low=range_low,
+                        range_high=range_high,
+                        range_pips=range_pips,
+                        anchor_index=anchor_index,
+                        anchor_unix=anchor_unix,
+                        check_result="width_reject",
+                        reason="range_exceeds_maximum",
+                    )
+                )
                 self._cursor += 1
                 continue
-            width_pips = width_price / self.pip_size
 
-            # reject if too narrow
-            if width_pips < self.min_swing_pips:
-                self._cursor += 1
-                continue
+            # This pair is small enough to watch for consolidation.
+            events.append(
+                self._pair_checked_event(
+                    bar=bar,
+                    pair_index=pair_index,
+                    pair_label=pair_label,
+                    range_low=range_low,
+                    range_high=range_high,
+                    range_pips=range_pips,
+                    anchor_index=anchor_index,
+                    anchor_unix=anchor_unix,
+                    check_result="accepted",
+                    reason=None,
+                )
+            )
 
-            # reject if too wide
-            if width_pips > self.max_range_pips:
-                self._cursor += 1
-                continue
+            events.append(
+                self._start_candidate(
+                    pair=pair,
+                    pair_index=pair_index,
+                    pair_label=pair_label,
+                    bar=bar,
+                )
+            )
+            break
 
-            # qualifying — start a candidate
-            return self._start_candidate(pair, bar)
+        return events
 
-        # no more pairs
-        return None
+    def _pair_checked_event(
+        self,
+        *,
+        bar: Candle,
+        pair_index: int,
+        pair_label: str,
+        range_low: float,
+        range_high: float,
+        range_pips: float,
+        anchor_index: int,
+        anchor_unix: int,
+        check_result: str,
+        reason: Optional[str],
+    ) -> ConsolidationEvent:
+        """Create one pair_checked event."""
+        return ConsolidationEvent(
+            kind="pair_checked",
+            at_index=bar.index,
+            at_unix=bar.unix_time,
+            pair_index=pair_index,
+            pair_label=pair_label,
+            range_low=round(range_low, 5),
+            range_high=round(range_high, 5),
+            range_pips=round(range_pips, 2),
+            anchor_index=anchor_index,
+            anchor_unix=anchor_unix,
+            check_result=check_result,
+            reason=reason,
+        )
 
     def _start_candidate(
         self,
+        *,
         pair: SwingPair,
+        pair_index: int,
+        pair_label: str,
         bar: Candle,
     ) -> ConsolidationEvent:
-        low_node = pair.low_node
-        high_node = pair.high_node
-        anchor = max(low_node.index, high_node.index)
-        anchor_unix = (low_node.unix_time if low_node.index == anchor
-                       else high_node.unix_time)
-        self._consumed_anchors.add(anchor)
+        """
+        Start watching one accepted range.
 
-        range_low = low_node.price
-        range_high = high_node.price
-        span = range_high - range_low
-        pips = span / self.pip_size
+        The current bar is already after `pair.anchor_index` and
+        `pair.anchor_unix`, but it is not counted here. Counting begins
+        on the next call to `_advance_candidate`.
+        """
+        range_low = pair.range_low
+        range_high = pair.range_high
+        range_pips = pair.range_width / self.pip_size
         position, zone = _zone(bar.close, range_low, range_high)
 
-        # NOTE: the swing-identifying candles are already inside the
-        # range by definition. We start counting inside bars from the
-        # NEXT bar onwards, so count starts at 0.
-        rec = ConsolidationRecord(
-            symbol=self.symbol, tf=self.tf,
+        record = ConsolidationRecord(
+            symbol=self.symbol,
+            tf=self.tf,
+            pair_index=pair_index,
+            pair_label=pair_label,
             range_low=round(range_low, 5),
             range_high=round(range_high, 5),
-            range_pips=round(pips, 1),
-            low_swing_index=low_node.index,
-            low_swing_unix=low_node.unix_time,
-            low_swing_price=round(low_node.price, 5),
-            high_swing_index=high_node.index,
-            high_swing_unix=high_node.unix_time,
-            high_swing_price=round(high_node.price, 5),
-            state="candidate",
-            candles_inside=0,
-            wick_out_count=0,
-            candles_outside_run=0,
-            bars_since_start=0,
-            anchor_index=anchor,
-            anchor_unix=anchor_unix,
+            range_pips=round(range_pips, 2),
+            low_swing_index=pair.low_node.index,
+            low_swing_unix=pair.low_node.unix_time,
+            low_swing_price=round(pair.low_node.price, 5),
+            high_swing_index=pair.high_node.index,
+            high_swing_unix=pair.high_node.unix_time,
+            high_swing_price=round(pair.high_node.price, 5),
+            anchor_index=pair.anchor_index,
+            anchor_unix=pair.anchor_unix,
             start_index=bar.index,
             start_unix=bar.unix_time,
+            state="candidate",
             last_price=round(bar.close, 5),
             position=round(position, 3),
             zone=zone,
         )
-        self._active = rec
+
+        self._active = record
         self._state = "CANDIDATE"
+
         return ConsolidationEvent(
-            kind="started", record=rec,
-            at_index=bar.index, at_unix=bar.unix_time,
+            kind="started",
+            record=record,
+            at_index=bar.index,
+            at_unix=bar.unix_time,
         )
 
     # ══════════════════════════════════════════════════════════
-    # CANDIDATE → advance one bar
+    # CANDIDATE: wait for formation or failure
     # ══════════════════════════════════════════════════════════
     def _advance_candidate(
         self,
         bar: Candle,
     ) -> Optional[ConsolidationEvent]:
-        rec = self._active
-        assert rec is not None
+        record = self._active
+        assert record is not None
 
-        # classify the bar
-        body_low = min(bar.open, bar.close)
-        body_high = max(bar.open, bar.close)
-        body_inside = rec.range_low <= body_low and body_high <= rec.range_high
-        close_inside = rec.range_low <= bar.close <= rec.range_high
-        wick_above = bar.high > rec.range_high
-        wick_below = bar.low < rec.range_low
-        is_wick_out = body_inside and (wick_above or wick_below)
+        if not _is_after_anchor(bar, record):
+            return None
 
-        new_inside = rec.candles_inside + (1 if body_inside else 0)
-        new_outside_run = 0 if close_inside else rec.candles_outside_run + 1
-        new_wick_outs = rec.wick_out_count + (1 if is_wick_out else 0)
-        new_bars = rec.bars_since_start + 1
-        position, zone = _zone(bar.close, rec.range_low, rec.range_high)
+        updated = self._update_record_for_bar(record, bar)
 
-        wick_events = rec.wick_events
-        if is_wick_out:
-            side = (
-                "both" if (wick_above and wick_below) else
-                "above" if wick_above else
-                "below"
-            )
-            overshoot_above = max(0.0, bar.high - rec.range_high) / self.pip_size
-            overshoot_below = max(0.0, rec.range_low - bar.low) / self.pip_size
-            wick_events = rec.wick_events + (WickEvent(
-                index=bar.index, unix=bar.unix_time, side=side,
-                bar_high=round(bar.high, 5), bar_low=round(bar.low, 5),
-                overshoot_above=round(overshoot_above, 2),
-                overshoot_below=round(overshoot_below, 2),
-            ),)
-
-        close_events = rec.close_events
-        if not close_inside and new_outside_run > 0:
-            side = "above" if bar.close > rec.range_high else "below"
-            overshoot = (
-                (bar.close - rec.range_high) if side == "above"
-                else (rec.range_low - bar.close)
-            ) / self.pip_size
-            close_events = rec.close_events + (CloseEvent(
-                index=bar.index, unix=bar.unix_time,
-                close=round(bar.close, 5), side=side,
-                overshoot=round(overshoot, 2),
-                run_count=new_outside_run,
-            ),)
-
-        # ── failure: early exit ─────────────────────────────
-        if new_outside_run >= self.exit_hold_bars:
+        # Price left the box twice on the same side before forming.
+        if updated.candles_outside_run >= self.exit_hold_bars:
             failed = replace(
-                rec,
+                updated,
                 state="failed",
                 fail_reason="early_exit",
-                candles_inside=new_inside,
-                wick_out_count=new_wick_outs,
-                candles_outside_run=new_outside_run,
-                bars_since_start=new_bars,
-                wick_events=wick_events,
-                close_events=close_events,
-                last_price=round(bar.close, 5),
-                position=round(position, 3),
-                zone=zone,
                 exit_index=bar.index,
                 exit_unix=bar.unix_time,
                 exit_price=round(bar.close, 5),
-                exit_direction=("up" if bar.close > rec.range_high else "down"),
+                exit_direction=_exit_direction(updated.outside_run_side),
             )
-            self._active = None
-            self._state = "IDLE"
-            self._cursor += 1
+            self._finish_active_pair()
+
             return ConsolidationEvent(
-                kind="failed", record=failed,
-                at_index=bar.index, at_unix=bar.unix_time,
+                kind="failed",
+                record=failed,
+                at_index=bar.index,
+                at_unix=bar.unix_time,
             )
 
-        # ── formation check ─────────────────────────────────
-        formed = new_inside >= self.min_candles_inside
-
-        updated = replace(
-            rec,
-            state="confirmed" if formed else "candidate",
-            candles_inside=new_inside,
-            wick_out_count=new_wick_outs,
-            candles_outside_run=new_outside_run,
-            bars_since_start=new_bars,
-            wick_events=wick_events,
-            close_events=close_events,
-            last_price=round(bar.close, 5),
-            position=round(position, 3),
-            zone=zone,
-        )
-
-        if formed:
-            self._active = updated
+        # Formation takes priority if this is also the maximum bar.
+        if updated.candles_inside >= self.min_candles_inside:
+            formed = replace(updated, state="confirmed")
+            self._active = formed
             self._state = "CONFIRMED"
+
             return ConsolidationEvent(
-                kind="formed", record=updated,
-                at_index=bar.index, at_unix=bar.unix_time,
+                kind="formed",
+                record=formed,
+                at_index=bar.index,
+                at_unix=bar.unix_time,
             )
 
-        # ── failure: stagnation ─────────────────────────────
-        if new_bars >= self.max_candidate_bars:
+        # Too much time passed without enough inside candles.
+        if updated.bars_since_start >= self.max_candidate_bars:
             failed = replace(
                 updated,
                 state="failed",
@@ -583,129 +700,254 @@ class ConsolidationTracker:
                 exit_unix=bar.unix_time,
                 exit_price=round(bar.close, 5),
             )
-            self._active = None
-            self._state = "IDLE"
-            self._cursor += 1
+            self._finish_active_pair()
+
             return ConsolidationEvent(
-                kind="failed", record=failed,
-                at_index=bar.index, at_unix=bar.unix_time,
+                kind="failed",
+                record=failed,
+                at_index=bar.index,
+                at_unix=bar.unix_time,
             )
 
-        # still a candidate
         self._active = updated
         return None
 
     # ══════════════════════════════════════════════════════════
-    # CONFIRMED → advance one bar
+    # CONFIRMED: wait for exit
     # ══════════════════════════════════════════════════════════
     def _advance_confirmed(
         self,
         bar: Candle,
     ) -> Optional[ConsolidationEvent]:
-        rec = self._active
-        assert rec is not None
+        record = self._active
+        assert record is not None
 
-        body_low = min(bar.open, bar.close)
-        body_high = max(bar.open, bar.close)
-        body_inside = rec.range_low <= body_low and body_high <= rec.range_high
-        close_inside = rec.range_low <= bar.close <= rec.range_high
-        wick_above = bar.high > rec.range_high
-        wick_below = bar.low < rec.range_low
-        is_wick_out = body_inside and (wick_above or wick_below)
+        if not _is_after_anchor(bar, record):
+            return None
 
-        new_inside = rec.candles_inside + (1 if body_inside else 0)
-        new_outside_run = 0 if close_inside else rec.candles_outside_run + 1
-        new_wick_outs = rec.wick_out_count + (1 if is_wick_out else 0)
-        new_bars = rec.bars_since_start + 1
-        position, zone = _zone(bar.close, rec.range_low, rec.range_high)
+        updated = self._update_record_for_bar(record, bar)
 
-        wick_events = rec.wick_events
-        if is_wick_out:
-            side = (
-                "both" if (wick_above and wick_below) else
-                "above" if wick_above else
-                "below"
-            )
-            overshoot_above = max(0.0, bar.high - rec.range_high) / self.pip_size
-            overshoot_below = max(0.0, rec.range_low - bar.low) / self.pip_size
-            wick_events = rec.wick_events + (WickEvent(
-                index=bar.index, unix=bar.unix_time, side=side,
-                bar_high=round(bar.high, 5), bar_low=round(bar.low, 5),
-                overshoot_above=round(overshoot_above, 2),
-                overshoot_below=round(overshoot_below, 2),
-            ),)
-
-        close_events = rec.close_events
-        if not close_inside and new_outside_run > 0:
-            side = "above" if bar.close > rec.range_high else "below"
-            overshoot = (
-                (bar.close - rec.range_high) if side == "above"
-                else (rec.range_low - bar.close)
-            ) / self.pip_size
-            close_events = rec.close_events + (CloseEvent(
-                index=bar.index, unix=bar.unix_time,
-                close=round(bar.close, 5), side=side,
-                overshoot=round(overshoot, 2),
-                run_count=new_outside_run,
-            ),)
-
-        # ── exit check ──────────────────────────────────────
-        if new_outside_run >= self.exit_hold_bars:
-            direction = "up" if bar.close > rec.range_high else "down"
+        # A confirmed range only ends after same-side outside closes.
+        if updated.candles_outside_run >= self.exit_hold_bars:
             exited = replace(
-                rec,
+                updated,
                 state="exited",
-                candles_inside=new_inside,
-                wick_out_count=new_wick_outs,
-                candles_outside_run=new_outside_run,
-                bars_since_start=new_bars,
-                wick_events=wick_events,
-                close_events=close_events,
-                last_price=round(bar.close, 5),
-                position=round(position, 3),
-                zone=zone,
                 exit_index=bar.index,
                 exit_unix=bar.unix_time,
                 exit_price=round(bar.close, 5),
-                exit_direction=direction,
+                exit_direction=_exit_direction(updated.outside_run_side),
             )
-            self._active = None
-            self._state = "IDLE"
-            self._cursor += 1
+            self._finish_active_pair()
+
             return ConsolidationEvent(
-                kind="exited", record=exited,
-                at_index=bar.index, at_unix=bar.unix_time,
+                kind="exited",
+                record=exited,
+                at_index=bar.index,
+                at_unix=bar.unix_time,
             )
 
-        # still inside
-        self._active = replace(
-            rec,
-            candles_inside=new_inside,
-            wick_out_count=new_wick_outs,
-            candles_outside_run=new_outside_run,
-            bars_since_start=new_bars,
-            wick_events=wick_events,
-            close_events=close_events,
+        self._active = updated
+        return None
+
+    # ══════════════════════════════════════════════════════════
+    # Shared candle processing
+    # ══════════════════════════════════════════════════════════
+    def _update_record_for_bar(
+        self,
+        record: ConsolidationRecord,
+        bar: Candle,
+    ) -> ConsolidationRecord:
+        """Process one candle against the active range box."""
+        body_low = min(bar.open, bar.close)
+        body_high = max(bar.open, bar.close)
+
+        body_inside = (
+            record.range_low <= body_low
+            and body_high <= record.range_high
+        )
+        close_inside = (
+            record.range_low <= bar.close <= record.range_high
+        )
+
+        wick_above = bar.high > record.range_high
+        wick_below = bar.low < record.range_low
+        wick_out = body_inside and (wick_above or wick_below)
+
+        position, zone = _zone(
+            price=bar.close,
+            low=record.range_low,
+            high=record.range_high,
+        )
+
+        # Outside closes must be on the same side to build a run.
+        if close_inside:
+            close_side: Optional[str] = None
+            outside_run = 0
+            outside_run_side = None
+        else:
+            close_side = (
+                "above"
+                if bar.close > record.range_high
+                else "below"
+            )
+
+            if record.outside_run_side == close_side:
+                outside_run = record.candles_outside_run + 1
+            else:
+                # First outside close, or price crossed from the other side.
+                outside_run = 1
+
+            outside_run_side = close_side
+
+        wick_events = record.wick_events
+        if wick_out:
+            wick_side = (
+                "both"
+                if wick_above and wick_below
+                else "above"
+                if wick_above
+                else "below"
+            )
+
+            overshoot_above = (
+                max(0.0, bar.high - record.range_high) / self.pip_size
+            )
+            overshoot_below = (
+                max(0.0, record.range_low - bar.low) / self.pip_size
+            )
+
+            wick_events = record.wick_events + (
+                WickEvent(
+                    index=bar.index,
+                    unix=bar.unix_time,
+                    side=wick_side,
+                    bar_high=round(bar.high, 5),
+                    bar_low=round(bar.low, 5),
+                    overshoot_above=round(overshoot_above, 2),
+                    overshoot_below=round(overshoot_below, 2),
+                ),
+            )
+
+        close_events = record.close_events
+        if close_side is not None:
+            overshoot = (
+                (bar.close - record.range_high)
+                if close_side == "above"
+                else (record.range_low - bar.close)
+            ) / self.pip_size
+
+            close_events = record.close_events + (
+                CloseEvent(
+                    index=bar.index,
+                    unix=bar.unix_time,
+                    close=round(bar.close, 5),
+                    side=close_side,
+                    overshoot=round(overshoot, 2),
+                    run_count=outside_run,
+                ),
+            )
+
+        is_equilibrium_touch = body_inside and zone == "equilibrium"
+
+        return replace(
+            record,
+            candles_inside=record.candles_inside + (1 if body_inside else 0),
+            wick_out_count=record.wick_out_count + (1 if wick_out else 0),
+            candles_outside_run=outside_run,
+            outside_run_side=outside_run_side,
+            equilibrium_touches=(
+                record.equilibrium_touches + 1
+                if is_equilibrium_touch
+                else record.equilibrium_touches
+            ),
+            bars_since_start=record.bars_since_start + 1,
             last_price=round(bar.close, 5),
             position=round(position, 3),
             zone=zone,
+            wick_events=wick_events,
+            close_events=close_events,
         )
-        return None
+
+    def _finish_active_pair(self) -> None:
+        """
+        End the active pair and move to the next pair in order.
+
+        The next pair does not start on the current candle. It is
+        checked on the next `on_bar()` call.
+        """
+        self._active = None
+        self._state = "IDLE"
+        self._cursor += 1
 
 
 # ═══════════════════════════════════════════════════════════════════
 # Helpers
 # ═══════════════════════════════════════════════════════════════════
+def _is_after_anchor(
+    bar: Candle,
+    record: ConsolidationRecord,
+) -> bool:
+    """
+    A candle is eligible only after the pair anchor.
+
+    Both checks are included intentionally. The candle must have an
+    index and Unix time later than the confirmed anchor swing.
+    """
+    return (
+        bar.index > record.anchor_index
+        and bar.unix_time > record.anchor_unix
+    )
+
+
+def _pair_label(pair_index: int) -> str:
+    """
+    Human-friendly pair label for logs.
+
+    0 -> a-b
+    1 -> b-c
+    2 -> c-d
+    ...
+    24 -> y-z
+
+    Larger values use pair_N.
+    """
+    if 0 <= pair_index < 25:
+        return (
+            f"{chr(ord('a') + pair_index)}-"
+            f"{chr(ord('a') + pair_index + 1)}"
+        )
+    return f"pair_{pair_index}"
+
+
+def _exit_direction(outside_run_side: Optional[str]) -> Optional[str]:
+    """Turn 'above'/'below' into 'up'/'down'."""
+    if outside_run_side == "above":
+        return "up"
+    if outside_run_side == "below":
+        return "down"
+    return None
+
+
 def _zone(price: float, low: float, high: float) -> tuple[float, str]:
+    """
+    Return price position and zone inside a range.
+
+    Example for range 0–100:
+        0–40     discount
+        40–60    equilibrium
+        60–100   premium
+    """
     span = high - low
     if span <= 0:
         return 0.5, "equilibrium"
-    pos = (price - low) / span
-    if pos < 0.4:
-        return pos, "discount"
-    if pos > 0.6:
-        return pos, "premium"
-    return pos, "equilibrium"
+
+    position = (price - low) / span
+
+    if position < 0.4:
+        return position, "discount"
+    if position > 0.6:
+        return position, "premium"
+    return position, "equilibrium"
 
 
 def make_tracker(
@@ -713,85 +955,34 @@ def make_tracker(
     tf: str,
     *,
     pip_size: float = 1.0,
-    min_swing_pips: Optional[float] = None,
+    max_range_pips: float = DEFAULT_MAX_RANGE_PIPS,
 ) -> ConsolidationTracker:
     """
-    Build a tracker with TF-specific defaults.
+    Build a consolidation tracker.
 
-    If `min_swing_pips` is not given, uses:
-        15m → 60
-        4h  → 80
-        others → 60
+    Defaults:
+        maximum pair size: 60 pips
+        candles required inside: 8
+        same-side outside closes required: 2
+        maximum candidate duration: 30 bars
     """
-    if min_swing_pips is None:
-        min_swing_pips = {"15m": 60.0, "4h": 80.0}.get(tf, 60.0)
     return ConsolidationTracker(
-        symbol=symbol, tf=tf,
+        symbol=symbol,
+        tf=tf,
         pip_size=pip_size,
-        min_swing_pips=min_swing_pips,
+        max_range_pips=max_range_pips,
     )
 
 
 __all__ = [
-    "ConsolidationTracker",
-    "ConsolidationRecord",
-    "ConsolidationEvent",
-    "WickEvent",
     "CloseEvent",
-    "make_tracker",
-    "DEFAULT_MIN_CANDLES_INSIDE",
+    "ConsolidationEvent",
+    "ConsolidationRecord",
+    "ConsolidationTracker",
     "DEFAULT_EXIT_HOLD_BARS",
     "DEFAULT_MAX_CANDIDATE_BARS",
+    "DEFAULT_MAX_RANGE_PIPS",
+    "DEFAULT_MIN_CANDLES_INSIDE",
+    "WickEvent",
+    "make_tracker",
 ]
-
-
-
-
-
-
-
-"""
-### Improvement Note — Consolidation Range Logic
-
-The consolidation tracker should be updated to make range detection more reliable and easier to review in the analysis file.
-
-**Example range:** price is between `0` and `100`.
-
-1. **Start counting after the swing is complete**
-   - Do not count the candle that creates the final swing point.
-   - If the range is completed at candle `20`, begin checking inside candles at candle `21`.
-
-2. **Count candle bodies inside the range**
-   - A candle counts as inside when both its open and close are between `0` and `100`.
-   - Example: open `40`, close `60` = inside candle.
-
-3. **Track wick-outs separately**
-   - If the candle body is inside but its wick goes outside the range, keep it as an inside candle and log a wick-out.
-   - Example: open `50`, close `70`, high `110` = inside candle with a wick above the range.
-   - A wick-out alone should not end the range.
-
-4. **Require two closes outside on the same side**
-   - A range exits upward only after two consecutive closes above `100`.
-   - A range exits downward only after two consecutive closes below `0`.
-   - Example: close `105`, then close `112` = confirmed upward exit.
-   - Example: close `105`, then close `-5` = not a confirmed exit; reset the outside count because price switched sides.
-
-5. **Log the reason each range ends**
-   - `formed`: reached the required number of inside candles.
-   - `early_exit`: price closed outside the range twice in the same direction before the range formed.
-   - `stagnated`: too many candles passed without enough inside candles.
-   - `exited`: a confirmed range closed outside twice in the same direction.
-
-6. **Keep the log easy to check**
-   - For every event, record:
-     - range low and high;
-     - swing/anchor candle index;
-     - event candle index;
-     - number of inside candles;
-     - wick-out count;
-     - outside-close count and direction;
-     - exit direction or failure reason.
-
-This will make it easier to compare the tracker output against the analysis data and understand exactly why each consolidation was formed, rejected, failed, or exited.
-
-"""
