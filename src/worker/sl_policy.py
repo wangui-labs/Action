@@ -26,8 +26,8 @@ class SLPolicy:
     rr_ratio: float = 3.0
 
     # ── breakeven ───────────────────────────────────────────────
-    be_at_r: float = 1.0
-    be_lock_pct: float = 0.0
+    be_at_r: float = 0.7
+    be_lock_pct: float = 0.1
 
     # ── breach handling ─────────────────────────────────────────
     on_breach: BreachPolicy = "close"
