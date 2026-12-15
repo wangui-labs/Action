@@ -162,6 +162,21 @@ class SwingPair:
     def range_width(self) -> float:
         return self.range_high - self.range_low
 
+    @property
+    def anchor_node(self) -> FractalNode:
+        """The later of the two swing nodes."""
+        return self.start if self.start.index >= self.end.index else self.end
+    
+    @property
+    def anchor_index(self) -> int:
+        """Candle index after which range candle counting may begin."""
+        return self.anchor_node.index
+    
+    @property
+    def anchor_unix(self) -> int:
+        """Time of the later swing node."""
+        return self.anchor_node.unix_time
+
 
 # ═══════════════════════════════════════════════════════════════════
 # OUTPUT 3 — FractalResult (backward compat)
