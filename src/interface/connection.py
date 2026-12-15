@@ -91,6 +91,13 @@ TickCallback = Callable[[str, dict], None]
 ConnectionStateCallback = Callable[[str, dict], None]
 
 
+def _require_symbol(symbol: str) -> str:                      # ← RESTORED
+    """Validate a symbol string; raise MT5ConnectionError if empty."""
+    if not symbol or not isinstance(symbol, str) or not symbol.strip():
+        raise MT5ConnectionError("require_symbol", -1, "empty symbol")
+    return symbol.strip()
+
+
 class Connection:
     """
     Owns the MT5 Python bridge and emits one event per new tick per symbol.
@@ -459,4 +466,67 @@ class Connection:
                 self._emit_connection_state("terminal_unavailable", state)
             return False
 
-     
+        # Terminal recovered after being unavailable.
+        if self._terminal_unavailable_reported:
+            self._terminal_unavailable_reported = False
+            log.info("MT5 terminal is available again; tick polling resumed")
+        return True
+
+    def _emit_new_ticks(self) -> None:                        # ← RESTORED
+        """
+        Poll each watched symbol and dispatch one tick event per new tick.
+
+        Deduplication: only symbols whose tick.time_msc has advanced since
+        the previous poll emit a callback.
+        """
+        for symbol in tuple(self._symbols):
+            tick = mt5.symbol_info_tick(symbol)
+            if tick is None:
+                continue
+
+            if self._last_tick_msc.get(symbol) == tick.time_msc:
+                continue
+
+            self._last_tick_msc[symbol] = tick.time_msc
+            payload = self._tick_payload(tick)
+
+            for callback in list(self._tick_callbacks):
+                try:
+                    callback(symbol, payload)
+                except Exception:
+                    name = getattr(callback, "__name__", repr(callback))
+                    log.exception("[loop] tick callback %s failed", name)
+
+    def _emit_connection_state(self, kind: str, state: dict) -> None:   # ← RESTORED
+        """
+        Invoke every registered connection-state callback with (kind, state).
+
+        One callback raising does not block the others. Errors are logged.
+        """
+        for callback in list(self._connection_callbacks):
+            try:
+                callback(kind, state)
+            except Exception:
+                name = getattr(callback, "__name__", repr(callback))
+                log.exception("connection-state callback %s failed", name)
+
+    @staticmethod
+    def _tick_payload(tick) -> dict:                          # ← RESTORED
+        """
+        Build the tick dict from an MT5 tick object.
+
+        Payload shape (documented in the module docstring):
+            {
+                "bid": float, "ask": float, "last": float,
+                "volume": float, "time": int, "time_msc": int, "flags": int,
+            }
+        """
+        return {
+            "bid":      float(tick.bid),
+            "ask":      float(tick.ask),
+            "last":     float(tick.last),
+            "volume":   float(tick.volume),
+            "time":     int(tick.time),
+            "time_msc": int(tick.time_msc),
+            "flags":    int(tick.flags),
+        }
