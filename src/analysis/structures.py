@@ -23,6 +23,7 @@ class EventKind(str, Enum):
     LEG_CONFIRMED            = "LegConfirmed"
     LEG_INVALIDATED          = "LegInvalidated"
     LEG_CLASSIFIED           = "LegClassified"
+    MSS_DETECTED             = "MSSDetected"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -162,6 +163,49 @@ class LegClassifiedPayload:
     bars_to_outcome: int
     final_zone: str             # zone at outcome time
 
+@dataclass(frozen=True)
+class MSSDetectedPayload:
+    """
+    One MSS observation — either a candidate (confirmed=False) or a
+    confirmed shift (confirmed=True).
+
+    Both stages carry the same reference / trigger / break_level fields.
+    The confirmed flag + break_* fields distinguish them.
+    """
+    # identity
+    symbol: str
+    tf: str
+    direction: str              # "bullish" | "bearish"
+
+    # reference — L1 (bullish: prior low; bearish: prior high)
+    reference_price: float
+    reference_index: int
+    reference_unix: int
+
+    # trigger — L2 (bullish: the LL; bearish: the HH)
+    trigger_price: float
+    trigger_index: int
+    trigger_unix: int
+
+    # break level — H1 (bullish: closest high before L2; bearish: closest low before H2)
+    break_level_price: float
+    break_level_index: int
+    break_level_unix: int
+
+    # detection time
+    detected_unix: int
+    detected_index: int
+
+    # confirmed?
+    confirmed: bool
+
+    # break details — populated when confirmed=True, None otherwise
+    break_price: float | None
+    break_index: int | None
+    break_unix: int | None
+    break_distance_atr: float | None
+    atr_at_break: float | None
+
 
 __all__ = [
     "EventKind",
@@ -169,4 +213,5 @@ __all__ = [
     "CandidateLegStartedPayload", "CandidateLegExtendedPayload",
     "EquilibriumProjectionPayload", "LegConfirmedPayload",
     "LegInvalidatedPayload", "LegClassifiedPayload",
+    "MSSDetectedPayload",                            # ← ADD
 ]

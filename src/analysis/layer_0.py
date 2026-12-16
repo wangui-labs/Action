@@ -3,12 +3,14 @@
 Layer 0 — the shot caller.
 
 The ONLY stateful, impure module in the pipeline.
-Owns per-(symbol, tf) FractalState and LegState. On each step:
+Owns per-(symbol, tf) FractalState, LegState, and MSS dedupe state.
+On each step:
     1. receives snap: {tf: [closed bars ≤ as_of]} for the dirty TFs only
     2. runs analyze_full per TF
     3. step_fractals → tier 1/2 payloads
     4. step_legs     → tier 3 payloads
-    5. publishes each payload as an Event on the bus
+    5. measure_mss   → MSSDetected payloads (deduped)
+    6. publishes each payload as an Event on the bus
 
 No detection logic. No leg logic. No window reads. Just orchestration + I/O.
 """
@@ -21,6 +23,7 @@ from typing import TYPE_CHECKING
 from src.data_structures.structures import Candle
 from src.logic.fractals import analyze_full, step_fractals, FractalState
 from src.logic.legs import LegState, step_legs
+from src.logic.mss import measure as measure_mss
 from src.analysis import structures as s
 from src.pipeline.settings import TF_MINUTES
 
@@ -38,6 +41,10 @@ class Layer0:
         self.bus = bus
         self._f_states: dict[tuple[str, str], FractalState] = {}
         self._l_states: dict[tuple[str, str], LegState]     = {}
+        # Dedupe set for MSS: (direction, trigger_index, confirmed)
+        # measure() re-returns every pattern in the window on each call —
+        # this set ensures each (pattern, stage) fires exactly once.
+        self._mss_seen: dict[tuple[str, str], set] = {}
 
     # ── main loop ────────────────────────────────────────────
     def step(self, symbol: str, as_of: datetime,
@@ -79,6 +86,61 @@ class Layer0:
                 if kind:
                     self._publish(kind, as_of, symbol, tf, p)
 
+            # ── MSS (tier 4) ────────────────────────────────
+            self._emit_mss(symbol, tf, as_of, bars, result)
+
+    # ── MSS emission with dedupe ────────────────────────────
+    def _emit_mss(self, symbol: str, tf: str, as_of: datetime,
+                  bars: tuple[Candle, ...], result) -> None:
+        """
+        Run measure_mss and publish new MSSDetected events.
+
+        measure_mss re-returns every pattern in the window on each call —
+        we dedupe by (direction, trigger_index, confirmed) so each
+        (pattern, stage) fires once:
+
+            candidate  — the LL/HH formed, waiting for break
+            confirmed  — a bar closed past the break level
+
+        A candidate and its confirmed counterpart share the same
+        (direction, trigger_index) but differ by the `confirmed` flag —
+        both are new events, both should fire once.
+        """
+        mss_result = measure_mss(bars, result, verbose=False)
+        if not mss_result or not mss_result.events:
+            return
+
+        key = (symbol, tf)
+        seen = self._mss_seen.setdefault(key, set())
+
+        for ev in mss_result.events:
+            sig = (ev.direction, ev.trigger_index, ev.confirmed)
+            if sig in seen:
+                continue
+            seen.add(sig)
+
+            payload = s.MSSDetectedPayload(
+                symbol=symbol, tf=tf, direction=ev.direction,
+                reference_price=ev.reference_price,
+                reference_index=ev.reference_index,
+                reference_unix=ev.reference_unix,
+                trigger_price=ev.trigger_price,
+                trigger_index=ev.trigger_index,
+                trigger_unix=ev.trigger_unix,
+                break_level_price=ev.break_level_price,
+                break_level_index=ev.break_level_index,
+                break_level_unix=ev.break_level_unix,
+                detected_unix=ev.detected_unix,
+                detected_index=ev.detected_index,
+                confirmed=ev.confirmed,
+                break_price=ev.break_price,
+                break_index=ev.break_index,
+                break_unix=ev.break_unix,
+                break_distance_atr=ev.break_distance_atr,
+                atr_at_break=ev.atr_at_break,
+            )
+            self._publish(s.EventKind.MSS_DETECTED.value, as_of, symbol, tf, payload)
+
     # ── payload → event kind ────────────────────────────────
     @staticmethod
     def _kind_for(payload) -> str | None:
@@ -102,6 +164,8 @@ class Layer0:
             return s.EventKind.LEG_INVALIDATED.value
         if isinstance(payload, s.LegClassifiedPayload):
             return s.EventKind.LEG_CLASSIFIED.value
+        if isinstance(payload, s.MSSDetectedPayload):
+            return s.EventKind.MSS_DETECTED.value
         return None
 
     # ── plumbing ─────────────────────────────────────────────
