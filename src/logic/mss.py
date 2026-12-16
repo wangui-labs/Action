@@ -531,3 +531,462 @@ __all__ = [
     "MSSEvent", "MSSResult", "measure",
     "DEFAULT_MIN_BREAK_ATR", "DEFAULT_ATR_PERIOD",
 ]
+
+
+
+
+
+"""
+. Add the bars_to_break field. It's 3 lines in mss.py, 2 lines in printer.py, and it's the data you need to evaluate the "fast patterns" question. One commit, one data field.
+
+2. Add the minimum-gap filter — reference_index → trigger_index gap ≥ N. This is the biggest signal-quality lever. 1m: N=5. 5m: N=5. 15m: N=3. 1h: N=3. 4h: N=2. D: N=1.
+
+python
+DEFAULT_MIN_REFERENCE_GAP_BY_TF = {
+    "1m":  5,
+    "5m":  5,
+    "15m": 3,
+    "1h":  3,
+    "4h":  2,
+    "D":   1,
+}
+Without this, every tiny LL/HH on 1m fires an MSS — the whipsawing you see at 23:49:47 is the symptom. With this, only structured LLs/HHs count as triggers.
+
+3. Then look at the confirmed/unconfirmed ratio. With the min-gap filter in place:
+
+If confirmed count drops from 7 to 3 → the filter removed 4 fast-but-confirmed events (did we lose good ones?).
+
+If confirmed count stays 7 → the filter removed only noise (good).
+
+4. Try min_break_atr = 0.25 — see if confirmed count jumps.
+
+5. Add leg_id correlation — so MSS and leg events can be joined without manual log reading.
+
+The core observation
+The MSS detector works — 35 events found in the catch-up, both directions, both stages. The mechanics are right.
+
+The problem is sensitivity. ~80% of candidates don't confirm — many are whipsaw noise on 1m. The fix is the minimum-gap filter — require the LL/HH to be structurally significant (not 4 bars apart on 1m).
+
+After the filter, re-run and compare confirmed counts. If 7 → 4 with the filter, the filter removed 3 fast-confirmations (which ones — real or noise?). That's the analysis to do next.
+
+Want me to write the bars_to_break + minimum-gap filter changes? Two files, ~25 lines. Then re-run and see the filtered count. That's the next step to make MSS actionable — right now it's too sensitive to trade on.
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1h  unix=1797390000  trace=
+  direction         : bullish
+  reference_price   : 3672.20700  (index 2916, unix 1797343200)
+  trigger_price     : 3670.49800  (index 2927, unix 1797386400)
+  break_level_price : 3704.30400  (index 2926, unix 1797382800)
+  detected_unix     : 1797386400  (bar index 2927)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 5m  unix=1797390000  trace=
+  direction         : bullish
+  reference_price   : 3693.08900  (index 35095, unix 1797382200)
+  trigger_price     : 3677.04000  (index 35106, unix 1797385500)
+  break_level_price : 3689.30300  (index 35103, unix 1797384600)
+  detected_unix     : 1797390000  (bar index 35121)
+  confirmed         : True
+  break_price       : 3693.12900
+  break_index       : 35121
+  break_unix        : 1797390000
+  break_distance_atr: 0.617
+  atr_at_break      : 6.1970
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 5m  unix=1797390000  trace=
+  direction         : bullish
+  reference_price   : 3677.04000  (index 35106, unix 1797385500)
+  trigger_price     : 3670.49800  (index 35111, unix 1797387000)
+  break_level_price : 3689.75100  (index 35108, unix 1797386100)
+  detected_unix     : 1797390000  (bar index 35121)
+  confirmed         : True
+  break_price       : 3693.12900
+  break_index       : 35121
+  break_unix        : 1797390000
+  break_distance_atr: 0.545
+  atr_at_break      : 6.1970
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797390000  trace=
+  direction         : bearish
+  reference_price   : 3685.82100  (index 175324, unix 1797389700)
+  trigger_price     : 3688.91400  (index 175328, unix 1797389940)
+  break_level_price : 3682.91000  (index 175326, unix 1797389820)
+  detected_unix     : 1797389940  (bar index 175328)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797390120  trace=
+  direction         : bullish
+  reference_price   : 3685.15300  (index 175235, unix 1797384360)
+  trigger_price     : 3684.15100  (index 175238, unix 1797384540)
+  break_level_price : 3688.78100  (index 175236, unix 1797384420)
+  detected_unix     : 1797390120  (bar index 175331)
+  confirmed         : True
+  break_price       : 3691.34400
+  break_index       : 175331
+  break_unix        : 1797390120
+  break_distance_atr: 1.079
+  atr_at_break      : 2.3759
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797390120  trace=
+  direction         : bullish
+  reference_price   : 3684.15100  (index 175238, unix 1797384540)
+  trigger_price     : 3683.49300  (index 175241, unix 1797384720)
+  break_level_price : 3689.30300  (index 175240, unix 1797384660)
+  detected_unix     : 1797390120  (bar index 175331)
+  confirmed         : True
+  break_price       : 3691.34400
+  break_index       : 175331
+  break_unix        : 1797390120
+  break_distance_atr: 0.859
+  atr_at_break      : 2.3759
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797390180  trace=
+  direction         : bullish
+  reference_price   : 3688.54000  (index 175230, unix 1797384060)
+  trigger_price     : 3685.64300  (index 175233, unix 1797384240)
+  break_level_price : 3691.18600  (index 175232, unix 1797384180)
+  detected_unix     : 1797390180  (bar index 175332)
+  confirmed         : True
+  break_price       : 3693.83500
+  break_index       : 175332
+  break_unix        : 1797390180
+  break_distance_atr: 1.119
+  atr_at_break      : 2.3678
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797390540  trace=
+  direction         : bearish
+  reference_price   : 3694.57300  (index 175333, unix 1797390240)
+  trigger_price     : 3694.82300  (index 175337, unix 1797390480)
+  break_level_price : 3691.52000  (index 175335, unix 1797390360)
+  detected_unix     : 1797390480  (bar index 175337)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797390540  trace=
+  direction         : bearish
+  reference_price   : 3694.57300  (index 175333, unix 1797390240)
+  trigger_price     : 3694.82300  (index 175337, unix 1797390480)
+  break_level_price : 3691.52000  (index 175335, unix 1797390360)
+  detected_unix     : 1797390540  (bar index 175338)
+  confirmed         : True
+  break_price       : 3688.50000
+  break_index       : 175338
+  break_unix        : 1797390540
+  break_distance_atr: 1.220
+  atr_at_break      : 2.4755
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 5m  unix=1797390600  trace=
+  direction         : bearish
+  reference_price   : 3687.78500  (index 35117, unix 1797388800)
+  trigger_price     : 3694.82300  (index 35122, unix 1797390300)
+  break_level_price : 3679.91700  (index 35118, unix 1797389100)
+  detected_unix     : 1797390300  (bar index 35122)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797390660  trace=
+  direction         : bullish
+  reference_price   : 3691.52000  (index 175335, unix 1797390360)
+  trigger_price     : 3687.88400  (index 175339, unix 1797390600)
+  break_level_price : 3694.82300  (index 175337, unix 1797390480)
+  detected_unix     : 1797390600  (bar index 175339)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 15m  unix=1797390900  trace=
+  direction         : bearish
+  reference_price   : 3689.75100  (index 11702, unix 1797385500)
+  trigger_price     : 3694.82300  (index 11707, unix 1797390000)
+  break_level_price : 3670.49800  (index 11703, unix 1797386400)
+  detected_unix     : 1797390000  (bar index 11707)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797391260  trace=
+  direction         : bullish
+  reference_price   : 3688.57600  (index 175347, unix 1797391080)
+  trigger_price     : 3686.83200  (index 175349, unix 1797391200)
+  break_level_price : 3691.11500  (index 175348, unix 1797391140)
+  detected_unix     : 1797391200  (bar index 175349)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797391560  trace=
+  direction         : bullish
+  reference_price   : 3686.83200  (index 175349, unix 1797391200)
+  trigger_price     : 3682.20000  (index 175354, unix 1797391500)
+  break_level_price : 3690.19000  (index 175351, unix 1797391320)
+  detected_unix     : 1797391500  (bar index 175354)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797391620  trace=
+  direction         : bearish
+  reference_price   : 3685.82100  (index 175324, unix 1797389700)
+  trigger_price     : 3688.91400  (index 175328, unix 1797389940)
+  break_level_price : 3682.91000  (index 175326, unix 1797389820)
+  detected_unix     : 1797391620  (bar index 175356)
+  confirmed         : True
+  break_price       : 3681.57600
+  break_index       : 175356
+  break_unix        : 1797391620
+  break_distance_atr: 0.609
+  atr_at_break      : 2.1897
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797391740  trace=
+  direction         : bullish
+  reference_price   : 3682.20000  (index 175354, unix 1797391500)
+  trigger_price     : 3681.18700  (index 175357, unix 1797391680)
+  break_level_price : 3684.40500  (index 175355, unix 1797391560)
+  detected_unix     : 1797391680  (bar index 175357)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797391860  trace=
+  direction         : bullish
+  reference_price   : 3681.18700  (index 175357, unix 1797391680)
+  trigger_price     : 3679.49600  (index 175359, unix 1797391800)
+  break_level_price : 3683.11400  (index 175358, unix 1797391740)
+  detected_unix     : 1797391800  (bar index 175359)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797391860  trace=
+  direction         : bullish
+  reference_price   : 3681.18700  (index 175357, unix 1797391680)
+  trigger_price     : 3679.49600  (index 175359, unix 1797391800)
+  break_level_price : 3683.11400  (index 175358, unix 1797391740)
+  detected_unix     : 1797391860  (bar index 175360)
+  confirmed         : True
+  break_price       : 3684.95600
+  break_index       : 175360
+  break_unix        : 1797391860
+  break_distance_atr: 0.795
+  atr_at_break      : 2.3180
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797391980  trace=
+  direction         : bearish
+  reference_price   : 3683.11400  (index 175358, unix 1797391740)
+  trigger_price     : 3685.28700  (index 175361, unix 1797391920)
+  break_level_price : 3679.49600  (index 175359, unix 1797391800)
+  detected_unix     : 1797391920  (bar index 175361)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 5m  unix=1797392100  trace=
+  direction         : bullish
+  reference_price   : 3687.88400  (index 35123, unix 1797390600)
+  trigger_price     : 3679.49600  (index 35127, unix 1797391800)
+  break_level_price : 3692.44200  (index 35124, unix 1797390900)
+  detected_unix     : 1797391800  (bar index 35127)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797392220  trace=
+  direction         : bearish
+  reference_price   : 3685.28700  (index 175361, unix 1797391920)
+  trigger_price     : 3685.63200  (index 175365, unix 1797392160)
+  break_level_price : 3682.11700  (index 175363, unix 1797392040)
+  detected_unix     : 1797392160  (bar index 175365)
+  confirmed         : False
+2026-12-15 23:49:47  ─── MSSDetected  XAUUSDm 1m  unix=1797392280  trace=
+  direction         : bullish
+  reference_price   : 3682.11700  (index 175363, unix 1797392040)
+  trigger_price     : 3681.59300  (index 175366, unix 1797392220)
+  break_level_price : 3685.63200  (index 175365, unix 1797392160)
+  detected_unix     : 1797392220  (bar index 175366)
+  confirmed         : False
+2026-12-15 23:49:48  ─── MSSDetected  XAUUSDm 1m  unix=1797396480  trace=
+  direction         : bullish
+  reference_price   : 3682.20000  (index 175354, unix 1797391500)
+  trigger_price     : 3681.18700  (index 175357, unix 1797391680)
+  break_level_price : 3684.40500  (index 175355, unix 1797391560)
+  detected_unix     : 1797396480  (bar index 175375)
+  confirmed         : True
+  break_price       : 3685.67500
+  break_index       : 175375
+  break_unix        : 1797396480
+  break_distance_atr: 0.689
+  atr_at_break      : 1.8443
+2026-12-15 23:50:04  ─── MSSDetected  XAUUSDm 5m  unix=1797396300  trace=
+  direction         : bearish
+  reference_price   : 3685.63200  (index 35128, unix 1797392100)
+  trigger_price     : 3687.05600  (index 35131, unix 1797396000)
+  break_level_price : 3681.54900  (index 35129, unix 1797392400)
+  detected_unix     : 1797396000  (bar index 35131)
+  confirmed         : False
+2026-12-15 23:52:01  ─── MSSDetected  XAUUSDm 1m  unix=1797396660  trace=
+  direction         : bearish
+  reference_price   : 3684.55300  (index 175373, unix 1797392640)
+  trigger_price     : 3686.54700  (index 175377, unix 1797396600)
+  break_level_price : 3682.83500  (index 175374, unix 1797392700)
+  detected_unix     : 1797396600  (bar index 175377)
+  confirmed         : False
+2026-12-15 23:55:02  ─── MSSDetected  XAUUSDm 1m  unix=1797396840  trace=
+  direction         : bullish
+  reference_price   : 3682.11700  (index 175363, unix 1797392040)
+  trigger_price     : 3681.59300  (index 175366, unix 1797392220)
+  break_level_price : 3685.63200  (index 175365, unix 1797392160)
+  detected_unix     : 1797396840  (bar index 175381)
+  confirmed         : True
+  break_price       : 3686.50900
+  break_index       : 175381
+  break_unix        : 1797396840
+  break_distance_atr: 0.642
+  atr_at_break      : 1.3656
+2026-12-16 00:02:02  ─── MSSDetected  XAUUSDm 1m  unix=1797397260  trace=
+  direction         : bearish
+  reference_price   : 3686.92500  (index 175380, unix 1797396780)
+  trigger_price     : 3690.44400  (index 175387, unix 1797397200)
+  break_level_price : 3685.55800  (index 175381, unix 1797396840)
+  detected_unix     : 1797397200  (bar index 175387)
+  confirmed         : False
+2026-12-16 00:07:02  ─── MSSDetected  XAUUSDm 1m  unix=1797397560  trace=
+  direction         : bearish
+  reference_price   : 3688.72400  (index 175390, unix 1797397380)
+  trigger_price     : 3689.27500  (index 175392, unix 1797397500)
+  break_level_price : 3685.89600  (index 175391, unix 1797397440)
+  detected_unix     : 1797397500  (bar index 175392)
+  confirmed         : False
+2026-12-16 00:10:02  ─── MSSDetected  XAUUSDm 1m  unix=1797397740  trace=
+  direction         : bearish
+  reference_price   : 3689.27500  (index 175392, unix 1797397500)
+  trigger_price     : 3690.74800  (index 175395, unix 1797397680)
+  break_level_price : 3687.57200  (index 175394, unix 1797397620)
+  detected_unix     : 1797397680  (bar index 175395)
+  confirmed         : False
+2026-12-16 00:12:02  ─── MSSDetected  XAUUSDm 1m  unix=1797397860  trace=
+  direction         : bullish
+  reference_price   : 3686.83200  (index 175349, unix 1797391200)
+  trigger_price     : 3682.20000  (index 175354, unix 1797391500)
+  break_level_price : 3690.19000  (index 175351, unix 1797391320)
+  detected_unix     : 1797397860  (bar index 175398)
+  confirmed         : True
+  break_price       : 3692.00400
+  break_index       : 175398
+  break_unix        : 1797397860
+  break_distance_atr: 0.926
+  atr_at_break      : 1.9596
+2026-12-16 00:13:02  ─── MSSDetected  XAUUSDm 1m  unix=1797397920  trace=
+  direction         : bullish
+  reference_price   : 3688.57600  (index 175347, unix 1797391080)
+  trigger_price     : 3686.83200  (index 175349, unix 1797391200)
+  break_level_price : 3691.11500  (index 175348, unix 1797391140)
+  detected_unix     : 1797397920  (bar index 175399)
+  confirmed         : True
+  break_price       : 3693.51900
+  break_index       : 175399
+  break_unix        : 1797397920
+  break_distance_atr: 1.188
+  atr_at_break      : 2.0241
+2026-12-16 00:17:01  ─── MSSDetected  XAUUSDm 1m  unix=1797398160  trace=
+  direction         : bearish
+  reference_price   : 3693.62100  (index 175400, unix 1797397980)
+  trigger_price     : 3694.19400  (index 175402, unix 1797398100)
+  break_level_price : 3692.14600  (index 175401, unix 1797398040)
+  detected_unix     : 1797398100  (bar index 175402)
+  confirmed         : False
+2026-12-16 00:17:01  ─── MSSDetected  XAUUSDm 1m  unix=1797398160  trace=
+  direction         : bearish
+  reference_price   : 3693.62100  (index 175400, unix 1797397980)
+  trigger_price     : 3694.19400  (index 175402, unix 1797398100)
+  break_level_price : 3692.14600  (index 175401, unix 1797398040)
+  detected_unix     : 1797398160  (bar index 175403)
+  confirmed         : True
+  break_price       : 3691.17300
+  break_index       : 175403
+  break_unix        : 1797398160
+  break_distance_atr: 0.530
+  atr_at_break      : 1.8361
+2026-12-16 00:19:02  ─── MSSDetected  XAUUSDm 1m  unix=1797398280  trace=
+  direction         : bullish
+  reference_price   : 3692.14600  (index 175401, unix 1797398040)
+  trigger_price     : 3690.57100  (index 175404, unix 1797398220)
+  break_level_price : 3694.19400  (index 175402, unix 1797398100)
+  detected_unix     : 1797398220  (bar index 175404)
+  confirmed         : False
+2026-12-16 00:24:02  ─── MSSDetected  XAUUSDm 1m  unix=1797398580  trace=
+  direction         : bullish
+  reference_price   : 3690.57100  (index 175404, unix 1797398220)
+  trigger_price     : 3689.72900  (index 175409, unix 1797398520)
+  break_level_price : 3693.07200  (index 175408, unix 1797398460)
+  detected_unix     : 1797398520  (bar index 175409)
+  confirmed         : False
+2026-12-16 00:25:04  ─── MSSDetected  XAUUSDm 5m  unix=1797398400  trace=
+  direction         : bearish
+  reference_price   : 3687.05600  (index 35131, unix 1797396000)
+  trigger_price     : 3694.19400  (index 35138, unix 1797398100)
+  break_level_price : 3685.60500  (index 35135, unix 1797397200)
+  detected_unix     : 1797398100  (bar index 35138)
+  confirmed         : False
+2026-12-16 00:28:02  ─── MSSDetected  XAUUSDm 1m  unix=1797398820  trace=
+  direction         : bullish
+  reference_price   : 3689.72900  (index 175409, unix 1797398520)
+  trigger_price     : 3688.14200  (index 175413, unix 1797398760)
+  break_level_price : 3692.90800  (index 175412, unix 1797398700)
+  detected_unix     : 1797398760  (bar index 175413)
+  confirmed         : False
+2026-12-16 00:32:02  ─── MSSDetected  XAUUSDm 1m  unix=1797399060  trace=
+  direction         : bearish
+  reference_price   : 3689.27500  (index 175392, unix 1797397500)
+  trigger_price     : 3690.74800  (index 175395, unix 1797397680)
+  break_level_price : 3687.57200  (index 175394, unix 1797397620)
+  detected_unix     : 1797399060  (bar index 175418)
+  confirmed         : True
+  break_price       : 3686.10300
+  break_index       : 175418
+  break_unix        : 1797399060
+  break_distance_atr: 0.664
+  atr_at_break      : 2.2134
+2026-12-16 00:33:02  ─── MSSDetected  XAUUSDm 1m  unix=1797399120  trace=
+  direction         : bullish
+  reference_price   : 3688.14200  (index 175413, unix 1797398760)
+  trigger_price     : 3684.49800  (index 175418, unix 1797399060)
+  break_level_price : 3690.86800  (index 175417, unix 1797399000)
+  detected_unix     : 1797399060  (bar index 175418)
+  confirmed         : False
+2026-12-16 00:38:02  ─── MSSDetected  XAUUSDm 1m  unix=1797399420  trace=
+  direction         : bearish
+  reference_price   : 3689.42200  (index 175421, unix 1797399240)
+  trigger_price     : 3693.01800  (index 175423, unix 1797399360)
+  break_level_price : 3687.13800  (index 175422, unix 1797399300)
+  detected_unix     : 1797399360  (bar index 175423)
+  confirmed         : False
+2026-12-16 00:40:04  ─── MSSDetected  XAUUSDm 5m  unix=1797399300  trace=
+  direction         : bullish
+  reference_price   : 3685.60500  (index 35135, unix 1797397200)
+  trigger_price     : 3684.49800  (index 35141, unix 1797399000)
+  break_level_price : 3694.19400  (index 35138, unix 1797398100)
+  detected_unix     : 1797399000  (bar index 35141)
+  confirmed         : False
+2026-12-16 00:42:01  ─── MSSDetected  XAUUSDm 1m  unix=1797399660  trace=
+  direction         : bullish
+  reference_price   : 3687.13800  (index 175422, unix 1797399300)
+  trigger_price     : 3685.56000  (index 175427, unix 1797399600)
+  break_level_price : 3693.01800  (index 175423, unix 1797399360)
+  detected_unix     : 1797399600  (bar index 175427)
+  confirmed         : False
+2026-12-16 00:45:01  ─── MSSDetected  XAUUSDm 1m  unix=1797399840  trace=
+  direction         : bearish
+  reference_price   : 3686.92500  (index 175380, unix 1797396780)
+  trigger_price     : 3690.44400  (index 175387, unix 1797397200)
+  break_level_price : 3685.55800  (index 175381, unix 1797396840)
+  detected_unix     : 1797399840  (bar index 175431)
+  confirmed         : True
+  break_price       : 3683.46400
+  break_index       : 175431
+  break_unix        : 1797399840
+  break_distance_atr: 0.787
+  atr_at_break      : 2.6616
+2026-12-16 00:45:01  ─── MSSDetected  XAUUSDm 1m  unix=1797399840  trace=
+  direction         : bearish
+  reference_price   : 3688.72400  (index 175390, unix 1797397380)
+  trigger_price     : 3689.27500  (index 175392, unix 1797397500)
+  break_level_price : 3685.89600  (index 175391, unix 1797397440)
+  detected_unix     : 1797399840  (bar index 175431)
+  confirmed         : True
+  break_price       : 3683.46400
+  break_index       : 175431
+  break_unix        : 1797399840
+  break_distance_atr: 0.914
+  atr_at_break      : 2.6616
+2026-12-16 00:45:01  ─── MSSDetected  XAUUSDm 1m  unix=1797399840  trace=
+  direction         : bearish
+  reference_price   : 3689.42200  (index 175421, unix 1797399240)
+  trigger_price     : 3693.01800  (index 175423, unix 1797399360)
+  break_level_price : 3687.13800  (index 175422, unix 1797399300)
+  detected_unix     : 1797399840  (bar index 175431)
+  confirmed         : True
+  break_price       : 3683.46400
+  break_index       : 175431
+  break_unix        : 1797399840
+  break_distance_atr: 1.380
+  atr_at_break      : 2.6616
+2026-12-16 00:45:03  ─── MSSDetected  XAUUSDm 5m  unix=1797399600  trace=
+  direction         : bearish
+  reference_price   : 3687.05600  (index 35131, unix 1797396000)
+  trigger_price     : 3694.19400  (index 35138, unix 1797398100)
+  break_level_price : 3685.60500  (index 35135, unix 1797397200)
+  detected_unix     : 1797399600  (bar index 35143)
+  confirmed         : True
+  break_price       : 3683.46400
+  break_index       : 35143
+  break_unix        : 1797399600
+  break_distance_atr: 0.531
+  atr_at_break      : 4.0349
+2026-12-16 00:45:04  ─── MSSDetected  XAUUSDm 15m  unix=1797399000  trace=
+  direction         : bearish
+  reference_price   : 3691.93500  (index 11711, unix 1797395400)
+  trigger_price     : 3694.19400  (index 11714, unix 1797398100)
+  break_level_price : 3683.89600  (index 11712, unix 1797396300)
+  detected_unix     : 1797398100  (bar index 11714)
+  confirmed         : False
+"""
