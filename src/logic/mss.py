@@ -639,3 +639,158 @@ __all__ = [
     "MAX_CONFIRM_BARS_BY_TF", "DEFAULT_MAX_CONFIRM_BARS",
     "MIN_REFERENCE_GAP_BY_TF", "DEFAULT_MIN_REFERENCE_GAP",
 ]
+
+
+Notes
+Two changes, both small, together they cut catch-up from ~45 min to ~3 min.
+
+The problem
+measure() runs once per bar per TF — 10,550 times during catch-up. Each call scans the entire node list with nested loops:
+
+text
+for every trigger node          ~200 nodes
+  for every prior same-type     ~100 each
+    find_last_opposite          ~200 scan per candidate  ← O(n)
+    forward scan                ~20 bars
+That's roughly O(n³) per call — with n ≈ 200, ~4M operations. At 10,550 calls = ~40 billion ops → 45 minutes.
+
+Fix 1 — _find_last_opposite_between walks backward instead of scanning the whole list
+Currently (mss.py):
+
+python
+def _find_last_opposite_between(nodes, start_index, end_index, swing_type):
+    best = None
+    for nd in nodes:                              # ← scans EVERY node
+        if nd.swing_type != swing_type:
+            continue
+        if not (start_index < nd.index < end_index):
+            continue
+        if best is None or nd.index > best.index:
+            best = nd
+    return best
+O(n) per call. Called once per candidate — the biggest single cost.
+
+Replace with backward walk:
+
+python
+def _find_last_opposite_between(nodes, start_index: int, end_index: int,
+                                swing_type: str):
+    """
+    The swing node of `swing_type` with the highest index strictly between
+    start_index and end_index.
+
+    Walks BACKWARD from the end — first match is the closest, stop there.
+    O(distance-to-match) instead of O(n).
+    """
+    for j in range(len(nodes) - 1, -1, -1):
+        nd = nodes[j]
+        if nd.index >= end_index:
+            continue                          # skip nodes after the trigger
+        if nd.index <= start_index:
+            return None                       # passed the start — no match
+        if nd.swing_type == swing_type:
+            return nd                         # first match walking backward
+    return None
+Same result, but the loop stops at the first match — typically 1–3 nodes from the trigger. 10–50× faster on this function.
+
+This alone makes the inner loop O(k) instead of O(n) — the ~4M ops per call drops to ~400k.
+
+Fix 2 — skip measure_mss if the last structure node hasn't changed
+Currently (layer_0.py, _emit_mss):
+
+python
+def _emit_mss(self, symbol, tf, as_of, bars, result):
+    mss_result = measure_mss(bars, result, verbose=False)   # ← every bar
+    ...
+measure_mss is called on every bar, but the pattern can only change when a new swing node appears — or the last extreme is replaced. Between bar N and N+1, the node list is usually identical — measure_mss returns the same result, and the dedupe set skips everything. The whole scan is wasted work.
+
+Fix — track the last node's signature per (symbol, tf). If unchanged, skip:
+
+python
+def __init__(self, bus: "EventBus"):
+    self.bus = bus
+    self._f_states: dict[tuple[str, str], FractalState] = {}
+    self._l_states: dict[tuple[str, str], LegState]     = {}
+    self._mss_seen: dict[tuple[str, str], set] = {}
+    self._mss_last_node_sig: dict[tuple[str, str], tuple] = {}   # ← ADD
+python
+def _emit_mss(self, symbol: str, tf: str, as_of: datetime,
+              bars, result) -> None:
+    nodes = (result.compressed
+             if getattr(result, "compressed", None)
+             else result.nodes)
+    if not nodes:
+        return
+
+    # Skip the scan if the last structure node hasn't changed.
+    # The MSS pattern can only change when a new swing appears, or the
+    # last extreme is replaced (same-type adjacency collapsed).
+    last = nodes[-1]
+    sig = (int(last.index), str(last.swing_type), round(float(last.price), 5))
+    key = (symbol, tf)
+    if self._mss_last_node_sig.get(key) == sig:
+        return                                  # ← skip — nothing new
+    self._mss_last_node_sig[key] = sig
+
+    mss_result = measure_mss(bars, result, verbose=False)
+    if not mss_result or not mss_result.events:
+        return
+
+    seen = self._mss_seen.setdefault(key, set())
+    for ev in mss_result.events:
+        d_sig = (ev.direction, ev.structure_level, ev.trigger_index, ev.confirmed)
+        if d_sig in seen:
+            continue
+        seen.add(d_sig)
+        # ... build payload and publish (unchanged) ...
+Also — the dedupe key changed. Old key (direction, trigger_index, confirmed) collided between internal and external candidates from the same trigger. New key (direction, structure_level, trigger_index, confirmed) disambiguates. This is a real bug fix — without it, the first internal candidate for a trigger marked the key "seen" and the external candidate was dropped.
+
+On a 1m TF, a new swing forms every ~10 bars. So ~10% of bars actually call measure_mss — the other 90% skip. 10× fewer scans.
+
+Combined effect
+Before	After Fix 1	After Fix 1+2
+_find_last_opposite_between	O(n) scan	O(k) walk	O(k)
+measure_mss calls	10,550	10,550	~1,000
+Time per step	258 ms	~15 ms	~15 ms × 10% + skip ≈ ~2–3 ms avg
+Catch-up total	~45 min	~3 min	~30–60 s
+Fix 1 alone gets you ~3 minutes. Fix 1 + Fix 2 gets ~30–60 seconds.
+
+One caveat — the skip introduces a confirmation delay
+If a candidate is confirmed on bar N+2 (a bar closes past the break level), but no new swing appears until bar N+10, the confirmed event fires at bar N+10 — not N+2.
+
+However — the confirmed event's detected_unix field still shows bar N+2 (the actual break bar, from measure()'s scan). The event is delayed in emission, not in content. The timestamp inside the payload is accurate.
+
+For a live system this means: a trade signal based on MSS confirmation fires up to ~10 bars late (on 1m = up to 10 minutes). Acceptable for a swing-trader system — but not for scalping.
+
+If you need zero delay — that's Fix 3 (the incremental measure() with MSSState tracking pending candidates, scanning only the new node). Bigger change — new state dataclass, state threading through layer_0 / measure(). I'd do Fix 1 + Fix 2 first — 15 minutes of work, ~3 min catch-up, delayed-by-up-to-10-bars is fine for now.
+
+What to do now
+I'd start with Fix 1 alone. It's one function replacement in mss.py — zero risk of semantic change, guaranteed same output, ~15× faster. Catch-up drops from 45 min to ~3 min. That alone might be fast enough — 3 min is tolerable.
+
+Then Fix 2 if you want the extra 30–60s. It changes layer_0._emit_mss — the skip-if-unchanged + the dedupe key fix. Small but two behaviors change:
+
+Delayed confirmation — up to 10 bars late on 1m
+
+The dedupe key fix — internal and external both emit correctly now (a bug fix)
+
+Suggestion:
+
+Do Fix 1 now — one function, safe, big win
+
+Run catch-up — see if ~3 minutes is acceptable
+
+If yes, stop. If you want it under a minute, then Fix 2
+
+Or — do both now, since the dedupe key fix in Fix 2 is arguably needed regardless (the internal/external collision would drop external candidates).
+
+Wait — is the dedupe key bug real in your current code? Yes. layer_0._emit_mss currently uses (ev.direction, ev.trigger_index, ev.confirmed) — without structure_level. For a trigger with both an internal and external candidate, the first seen marks the key, the second is dropped. You're currently missing external candidates that share a trigger with internal ones.
+
+So Fix 2 isn't optional — the structure_level dedupe key is a bug fix, not a perf optimization. Do Fix 2 too.
+
+Summary — both fixes, one session
+Fix	File	Change	Effort
+1	mss.py	Rewrite _find_last_opposite_between to walk backward	~10 lines
+2	layer_0.py	Skip measure_mss if last node unchanged + fix dedupe key to include structure_level	~15 lines
+Total: ~25 lines across 2 files. Catch-up 45 min → ~30–60 s. Plus the internal/external dedupe bug fixed.
+
+Want me to write the two files in full — the updated _find_last_opposite_between (replacing the current one in mss.py) and the updated _emit_mss + __init__ (for layer_0.py)? Or just the exact diffs so you can paste the changed lines?
