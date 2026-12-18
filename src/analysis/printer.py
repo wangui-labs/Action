@@ -171,6 +171,7 @@ def _format(ev: Event) -> str:
 
     elif ev.kind == "MSSDetected":
         lines.append(f"  direction         : {p.direction}")
+        lines.append(f"  structure_level   : {p.structure_level}")        # ← ADD
         lines.append(f"  reference_price   : {p.reference_price:.5f}  "
                      f"(index {p.reference_index}, unix {p.reference_unix})")
         lines.append(f"  trigger_price     : {p.trigger_price:.5f}  "
@@ -186,6 +187,7 @@ def _format(ev: Event) -> str:
             lines.append(f"  break_unix        : {p.break_unix}")
             lines.append(f"  break_distance_atr: {p.break_distance_atr:.3f}")
             lines.append(f"  atr_at_break      : {p.atr_at_break:.4f}")
+            lines.append(f"  body_atr          : {p.body_atr:.3f}")      # ← ADD
 
     return "\n".join(lines)
 

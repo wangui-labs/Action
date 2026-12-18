@@ -165,17 +165,11 @@ class LegClassifiedPayload:
 
 @dataclass(frozen=True)
 class MSSDetectedPayload:
-    """
-    One MSS observation — either a candidate (confirmed=False) or a
-    confirmed shift (confirmed=True).
-
-    Both stages carry the same reference / trigger / break_level fields.
-    The confirmed flag + break_* fields distinguish them.
-    """
     # identity
     symbol: str
     tf: str
     direction: str              # "bullish" | "bearish"
+    structure_level: str        # "internal" | "external"    ← ADD
 
     # reference — L1 (bullish: prior low; bearish: prior high)
     reference_price: float
@@ -205,6 +199,7 @@ class MSSDetectedPayload:
     break_unix: int | None
     break_distance_atr: float | None
     atr_at_break: float | None
+    body_atr: float | None                    # ← ADD
 
 
 __all__ = [

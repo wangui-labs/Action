@@ -121,6 +121,7 @@ class Layer0:
 
             payload = s.MSSDetectedPayload(
                 symbol=symbol, tf=tf, direction=ev.direction,
+                structure_level=ev.structure_level,          # ← ADD
                 reference_price=ev.reference_price,
                 reference_index=ev.reference_index,
                 reference_unix=ev.reference_unix,
@@ -138,7 +139,10 @@ class Layer0:
                 break_unix=ev.break_unix,
                 break_distance_atr=ev.break_distance_atr,
                 atr_at_break=ev.atr_at_break,
+                body_atr=ev.body_atr,                        # ← ADD
             )
+
+
             self._publish(s.EventKind.MSS_DETECTED.value, as_of, symbol, tf, payload)
 
     # ── payload → event kind ────────────────────────────────
