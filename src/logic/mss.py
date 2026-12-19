@@ -640,5 +640,617 @@ __all__ = [
     "MIN_REFERENCE_GAP_BY_TF", "DEFAULT_MIN_REFERENCE_GAP",
 ]
 
+# MSS Tracker — New Ideas to Explore
+
+## Main goal
+
+Change MSS from a function that repeatedly scans all historical candles into a **forward-moving tracker**.
+
+The tracker should process information only as time moves forward.
+
+At time `t`, it may use:
+
+```text
+- candles that have already closed by time t;
+- swings already confirmed by the fractal logic;
+- legs already confirmed by the leg logic;
+- MSS candidates already created earlier.
+```
+
+It must not use future candles or future swing confirmations.
+
+---
+
+# Why change the current MSS logic
+
+The current MSS function repeatedly scans:
+
+```text
+all previous swings
+all possible lower lows / higher highs
+all later candles after each trigger
+```
+
+During six-month catch-up, this happens repeatedly as each new candle is processed.
+
+Example:
+
+```text
+At candle 100: scan candles 1–100.
+At candle 101: scan candles 1–101 again.
+At candle 102: scan candles 1–102 again.
+```
+
+This is correct for time safety, but slow because most old work is repeated.
+
+The new tracker should remember what it found earlier.
+
+```text
+New candle arrives:
+    process only the new candle and any newly confirmed swings.
+
+Do not restart the full MSS scan.
+```
+
+---
+
+# Main architecture
+
+```text
+Closed candle at time t
+        ↓
+Fractal logic confirms any new swing nodes
+        ↓
+Compressed swing list is updated
+        ↓
+Leg tracker provides current direction context, if available
+        ↓
+MSS tracker:
+    - sees newly confirmed swings;
+    - creates new MSS candidates;
+    - checks old pending candidates against the current close;
+    - confirms or expires candidates.
+```
+
+The MSS tracker should not detect or label fractals itself.
+
+```text
+fractals.py:
+    detects swings;
+    labels HH, HL, LH, and LL;
+    creates compressed swings.
+
+mss.py:
+    consumes confirmed swings;
+    creates and tracks MSS candidates;
+    emits events.
+```
+
+---
+
+# Use compressed swings
+
+Use the compressed swing list as the MSS input:
+
+```python
+fractal_result = analyze_full(bars, verbose=False)
+
+swings = fractal_result.compressed
+```
+
+Compressed swings are better because they create a cleaner alternating structure:
+
+```text
+high → low → high → low → high
+```
+
+instead of a noisy raw sequence that could contain repeated highs or repeated lows.
+
+Example:
+
+```text
+Raw swings:
+high 100 → low 60 → low 55 → high 80
+
+Compressed swings:
+high 100 → low 55 → high 80
+```
+
+The MSS tracker should store a limited nearby list, such as the latest 50 confirmed compressed swings.
+
+---
+
+# The new MSS candidate concept
+
+A lower low or higher high does not immediately prove a reversal.
+
+It creates an **MSS candidate**.
+
+The tracker then watches later candles to see whether price breaks the required opposing swing level.
+
+Candidate states:
+
+```text
+pending
+confirmed
+expired
+```
+
+Suggested event types:
+
+```text
+candidate_created
+confirmed
+expired
+```
+
+---
+
+# Bullish MSS: internal/local example
+
+Assume the market is moving down.
+
+```text
+Index 10: swing high = 100
+Index 14: swing low  = 60
+Index 18: swing high = 80
+Index 22: swing low  = 50
+Index 26: swing high = 70
+Index 30: swing low  = 30
+```
+
+Sequence:
+
+```text
+H100 → L60 → H80 → L50 → H70 → L30
+```
+
+At index `30`:
+
+```text
+Previous low: 50
+Latest high:  70
+New low:      30
+```
+
+Because:
+
+```text
+30 < 50
+```
+
+price made a lower low.
+
+Create a pending bullish candidate:
+
+```text
+reference low: 50
+trigger low: 30
+break target: 70
+created at: when the low at 30 becomes confirmed
+expiry: seven days after candidate creation
+```
+
+Then watch only new candle closes:
+
+```text
+Close 45 → still waiting
+Close 55 → still waiting
+Close 68 → still waiting
+Close 72 → above 70
+```
+
+Result:
+
+```text
+Bullish internal MSS confirmed.
+```
+
+---
+
+# Bearish MSS: internal/local example
+
+Assume the market is moving up.
+
+```text
+Index 10: swing low  = 30
+Index 14: swing high = 60
+Index 18: swing low  = 45
+Index 22: swing high = 70
+Index 26: swing low  = 50
+Index 30: swing high = 100
+```
+
+Sequence:
+
+```text
+L30 → H60 → L45 → H70 → L50 → H100
+```
+
+At index `30`:
+
+```text
+Previous high: 70
+Latest low:     50
+New high:      100
+```
+
+Because:
+
+```text
+100 > 70
+```
+
+price made a higher high.
+
+Create a pending bearish candidate:
+
+```text
+reference high: 70
+trigger high: 100
+break target: 50
+created at: when the high at 100 becomes confirmed
+expiry: seven days after candidate creation
+```
+
+Then watch new closes:
+
+```text
+Close 65 → still waiting
+Close 55 → still waiting
+Close 48 → below 50
+```
+
+Result:
+
+```text
+Bearish internal MSS confirmed.
+```
+
+---
+
+# Seven-day confirmation window
+
+For now, remove ATR from MSS confirmation.
+
+Use a time-based expiry that works consistently across all timeframes.
+
+```python
+DEFAULT_CONFIRMATION_WINDOW_S = 7 * 24 * 60 * 60
+```
+
+That equals:
+
+```text
+604,800 seconds
+```
+
+A candidate is valid for seven days after it becomes known.
+
+Example:
+
+```text
+Candidate created at Unix time 1,000,000.
+Expiry:
+1,000,000 + 604,800 = 1,604,800.
+```
+
+Rules:
+
+```text
+Bullish:
+    confirm if a candle closes above target high before expiry.
+
+Bearish:
+    confirm if a candle closes below target low before expiry.
+
+If the expiry time is reached first:
+    emit expired event.
+```
+
+Use candidate creation time—not only the original swing candle time—because a fractal swing may become known one or more candles after it occurs.
+
+---
+
+# Internal and external structure levels
+
+The future tracker should support both a smaller local shift and a larger market shift.
+
+## Internal MSS
+
+An internal MSS is the nearest structure break after the newest lower low or higher high.
+
+Example:
+
+```text
+L60 → H100 → L55 → H85 → L50
+```
+
+For the newest sequence:
+
+```text
+Reference low: 55
+Trigger low: 50
+Target high: 85
+```
+
+Result:
+
+```text
+Close above 85 = internal bullish MSS.
+```
+
+This may show the immediate selling move is weakening.
+
+---
+
+## External MSS
+
+An external MSS is a break of the larger target associated with the earlier sweep.
+
+Using the same sequence:
+
+```text
+L60 → H100 → L55 → H85 → L50
+```
+
+Use:
+
+```text
+Reference low: 60
+First sweep: 55
+Latest low: 50
+Larger target high: 100
+```
+
+Result:
+
+```text
+Close above 100 = external bullish MSS.
+```
+
+This is stronger evidence that the broader bearish structure has changed.
+
+---
+
+# Recommended first version
+
+Start with **internal MSS only**.
+
+This is simpler, fast, and easy to validate.
+
+For a new confirmed lower low:
+
+```text
+previous same-type low = reference low
+latest opposite swing high = target
+new low = trigger
+
+if trigger low < reference low:
+    create bullish internal candidate
+```
+
+For a new confirmed higher high:
+
+```text
+previous same-type high = reference high
+latest opposite swing low = target
+new high = trigger
+
+if trigger high > reference high:
+    create bearish internal candidate
+```
+
+At each later candle:
+
+```text
+bullish candidate:
+    confirm when close > target high
+
+bearish candidate:
+    confirm when close < target low
+```
+
+After internal MSS works reliably, add external candidates.
+
+---
+
+# Use leg information as context, not as the MSS level
+
+A confirmed leg tells the tracker which direction the market has been moving.
+
+Example:
+
+```text
+Confirmed leg:
+direction = down
+start = 100
+end = 30
+```
+
+This means:
+
+```text
+Market has been moving down.
+Watch primarily for a bullish MSS.
+```
+
+But the leg alone should not determine the exact break target.
+
+The swing list still determines the level:
+
+```text
+Down leg: 100 → 30
+Latest swing high before low 30: 70
+
+Bullish MSS target:
+70
+```
+
+Simple rule:
+
+```text
+Leg = direction context.
+Swings = actual MSS reference and target levels.
+```
+
+---
+
+# Candidate replacement and duplicate control
+
+The tracker should not create unlimited candidates.
+
+For the first version, keep only one pending internal candidate per direction:
+
+```text
+one bullish internal candidate
+one bearish internal candidate
+```
+
+Example:
+
+```text
+New lower low at 50:
+    bullish candidate target = 85.
+
+Later lower low at 40:
+    replace the old bullish candidate with the new local candidate.
+    new target = the latest high before 40.
+```
+
+The replaced candidate can emit:
+
+```text
+candidate_replaced
+```
+
+or:
+
+```text
+invalidated
+```
+
+This keeps the tracker small and reflects the newest market structure.
+
+External candidates can be added later as a separate single active candidate per direction.
+
+---
+
+# Suggested data held by an MSS candidate
+
+```text
+direction:
+    bullish or bearish
+
+structure_level:
+    internal or external
+
+status:
+    pending, confirmed, expired, invalidated
+
+reference swing:
+    low for bullish / high for bearish
+
+trigger swing:
+    lower low for bullish / higher high for bearish
+
+target swing:
+    high for bullish / low for bearish
+
+created index and Unix time:
+    when the candidate became known
+
+expiry index and Unix time:
+    normally candidate creation plus seven days
+
+confirmation index and Unix time:
+    populated after confirmation
+
+confirmation close:
+    populated after confirmation
+```
+
+All swing references should retain:
+
+```text
+price
+candle index
+Unix time
+swing type
+```
+
+---
+
+# Time-safe rules
+
+At every time `t`:
+
+```text
+Use only closed candles at or before t.
+Use only swings confirmed at or before t.
+Do not use future candles to identify a swing.
+Do not use future highs/lows to select an MSS target.
+```
+
+The tracker receives a current list of fractals/compressed swings. It only adds swings that were not already seen.
+
+A simple swing identity is:
+
+```python
+(swing.index, swing.swing_type)
+```
+
+---
+
+# Simple tracker interface
+
+The new tracker should look similar to the consolidation tracker:
+
+```python
+tracker = MSSTracker(
+    symbol="XAUUSDm",
+    tf="15m",
+    confirmation_window_s=7 * 24 * 60 * 60,
+)
+
+events = tracker.on_bar(
+    bar=current_closed_bar,
+    swings=fractal_result.compressed,
+)
+```
+
+The call should return only events that happened on that bar:
+
+```text
+candidate_created
+candidate_replaced
+confirmed
+expired
+```
+
+---
+
+# Performance benefit
+
+Old method:
+
+```text
+For every new candle:
+    scan all old swings;
+    scan all old candle history;
+    rediscover old MSS events.
+```
+
+New tracker:
+
+```text
+For every new candle:
+    add newly confirmed swings;
+    check a small number of active candidates;
+    emit event only if state changed.
+```
+
+This preserves the no-future-data rule while eliminating repeated scans of the same six months of history.
+
 
 
