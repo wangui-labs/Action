@@ -7,6 +7,8 @@ Responsibilities:
     2. Catch up: replay FULL history oldest → newest through Layer0.
     3. Drive layer_0 on every closed-bar arrival (live).
     4. Own the EventBus and Layer0 instances.
+    5. Provide run_analysis_thread(...) — the full background lifecycle:
+       catch_up → wire_printers → wire → feed.attach → decide → gate → order.
 
 It does NOT contain analysis logic — that lives in layer_0 / fractals / legs.
 It does NOT print — that's a listener (printer.EventPrinter).
@@ -14,15 +16,14 @@ It does NOT own the feed or windows — those come from bootstrap().
 
 Catch-up vs live:
     • catch_up()   replays the FULL window. No MIN_BARS gate — engines see
-                   every bar from bar 3 onward. This is the "analyse all the
-                   bars" mode. O(n²) per TF — expect minutes on 6 months.
-    • on_time()    live path. Gated by MIN_BARS_BY_TF per TF so live analysis
-                   never runs on a freshly-filled window.
+                   every bar from bar 3 onward.
+    • on_time()    live path. Gated by MIN_BARS_BY_TF per TF.
 """
 from __future__ import annotations
 
 import bisect
 import logging
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Callable
@@ -141,8 +142,7 @@ class Analysis:
         window is emitted. This is the "analyse all the bars" mode.
 
         Cost: O(n²) per TF — analyze_full re-runs on the growing slice
-        each cursor step. Expect 5–15 minutes on first run for a 6-month
-        window across 6 TFs. Acceptable as a one-time startup cost.
+        each cursor step. Expect minutes on 6 months.
 
         Events go to the bus; attach printer *after* catch_up to keep
         the terminal clean and dump historical events to log.log and
@@ -150,14 +150,11 @@ class Analysis:
 
         Returns the number of events published.
         """
-        # 1. Build per-TF full-window slices and the timestamp index.
-        #    slices[(sym, tf)] = bars sorted ascending
-        #    closes_by_sym[sym] = sorted list of (utc_time, tf)
         slices: dict[tuple[str, str], tuple] = {}
         closes_by_sym: dict[str, list[tuple[datetime, str]]] = defaultdict(list)
 
         for (sym, tf), w in self.layer.windows.items():
-            bars = w.bars()                # FULL window — no cap
+            bars = w.bars()
             if len(bars) < 3:
                 continue
             slices[(sym, tf)] = bars
@@ -170,14 +167,12 @@ class Analysis:
 
         total_events = 0
 
-        # 2. Per symbol: walk timestamps in chronological order.
         for sym, entries in closes_by_sym.items():
             entries.sort(key=lambda e: (e[0], e[1]))
             log.info("catch_up  sym=%s  timestamps=%d  span=%s .. %s",
                      sym, len(entries),
                      entries[0][0].isoformat(), entries[-1][0].isoformat())
 
-            # Group consecutive entries by timestamp → set of dirty TFs at t.
             i = 0
             n_steps = 0
             while i < len(entries):
@@ -187,8 +182,6 @@ class Analysis:
                     dirty.add(entries[i][1])
                     i += 1
 
-                # For each dirty TF, snapshot up to t from its slice.
-                # NO GATE — any TF with ≥ 3 bars up to t is analysed.
                 snap: dict[str, tuple] = {}
                 for tf in dirty:
                     bars = slices[(sym, tf)]
@@ -226,6 +219,156 @@ class Analysis:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# THE ANALYSIS THREAD LIFECYCLE
+# ═══════════════════════════════════════════════════════════════════
+
+def run_analysis_thread(
+    *,
+    layer: DataLayer,
+    conn,
+    acc,
+    order,
+    symbol: str,
+    dry_run: bool = True,
+    risk_budget: float = 20.0,
+    min_rr: float = 1.5,
+) -> None:
+    """
+    The full analysis pipeline — run once, on the analysis thread.
+
+    Sequence:
+        1. Analysis(layer) + warm_up
+        2. catch_up — replay the full window through Layer0
+        3. wire_printers — dump events to log.log / legs.log / mss.log
+        4. wire_analysis_arrival — subscribe safe.on_time to the feed
+        5. feed.attach(conn) — register poll_once → live bars flow
+        6. DecisionEngine.decide — build TradePlan from observations
+        7. human_gate — operator approves or rejects
+        8. If approved: send the plan to MT5 via order.buy_market/sell_market
+
+    feed.attach is the last live-wiring step — so poll_once does not
+    fire during catch-up. Live bars flow only after catch-up is complete.
+
+    Args:
+        layer       — DataLayer (windows + feed)
+        conn        — Connection (for feed.attach)
+        acc         — Account (bid/ask for the decision)
+        order       — Order instance (MT5 order interface)
+        symbol      — the symbol being traded
+        dry_run     — if True, human_gate never approves (no order sent)
+        risk_budget — $ risk per trade (DecisionEngine)
+        min_rr      — minimum risk/reward (DecisionEngine)
+
+    On exception: logged; the thread exits. Main thread continues
+    (tick loop + SL worker keep running).
+    """
+    # Imports inside the function — these pull in the decision/human_gate
+    # layers; keeping the imports local avoids a circular import chain
+    # (decision → analysis? and analysis → decision) if that ever arises.
+    from src.analysis.printer import wire_printers
+    from src.analysis.safe import SafeAnalysis
+    from src.analysis.decision import DecisionEngine
+    from src.analysis.human_gate import human_gate
+
+    try:
+        log.info("=== analysis thread started ===")
+
+        analysis = Analysis(layer)
+        analysis.warm_up(strict=False)
+
+        log.info("=== catch_up starting (FULL window, no gate) ===")
+        t0 = time.time()
+        n_events = analysis.catch_up()
+        log.info("=== catch_up done  events=%d  elapsed=%.2fs ===",
+                 n_events, time.time() - t0)
+
+        wire_printers(analysis.bus, dump_catchup=True)
+
+        safe = SafeAnalysis(analysis)
+        wire_analysis_arrival(layer, safe)
+
+        layer.feed.attach(conn)
+        log.info("=== feed attached — live analysis running ===")
+
+        # ── decision ────────────────────────────────────────
+        log.info("=== building decision from observations ===")
+        engine = DecisionEngine(risk_budget=risk_budget, min_rr=min_rr)
+        plan = engine.decide(
+            events=analysis.event_log(),
+            layer=layer,
+            symbol=symbol,
+            acc=acc,
+            now_unix=int(time.time()),
+        )
+        log.info("=== decision: %s — %s  (plan_id=%s) ===",
+                 plan.side, plan.reason, plan.plan_id)
+
+        # ── human gate ──────────────────────────────────────
+        approved = human_gate(plan, dry_run=dry_run)
+
+        # ── send the approved plan ─────────────────────────
+        if approved:
+            _send_to_order(plan, order)
+
+    except Exception:
+        log.exception("=== analysis thread failed ===")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# ORDER SEND — the last step, straight to MT5
+# ═══════════════════════════════════════════════════════════════════
+
+def _send_to_order(plan, order) -> None:
+    """
+    Send the approved TradePlan to MT5 — one call, no adapter.
+
+    BUY  → order.buy_market(symbol, volume, stop_loss, take_profit)
+    SELL → order.sell_market(symbol, volume, stop_loss, take_profit)
+
+    The plan's stop_loss and take_profit[0] go with the request —
+    MT5's SL and TP enforce the exit. No SL worker needed.
+
+    The order comment carries the plan_id — audit chain:
+        MSS → plan → gate approval → order comment → position
+
+    Logs the raw OrderSendResult — retcode, order ticket, fill price.
+    """
+    tp = plan.take_profit[0] if plan.take_profit else None
+    comment = f"mss-plan-{plan.side.lower()}-{plan.plan_id}"
+
+    try:
+        if plan.side == "BUY":
+            result = order.buy_market(
+                symbol=plan.symbol,
+                volume=plan.lot_size,
+                stop_loss=plan.stop_loss,
+                take_profit=tp,
+                comment=comment,
+            )
+        elif plan.side == "SELL":
+            result = order.sell_market(
+                symbol=plan.symbol,
+                volume=plan.lot_size,
+                stop_loss=plan.stop_loss,
+                take_profit=tp,
+                comment=comment,
+            )
+        else:
+            log.warning("=== _send_to_order: unknown side %r ===", plan.side)
+            return
+
+        log.info(
+            "=== ORDER SENT  plan_id=%s  side=%s  vol=%.2f  "
+            "sl=%.2f  tp=%.2f  result=%s ===",
+            plan.plan_id, plan.side, plan.lot_size or 0.0,
+            plan.stop_loss or 0.0, tp or 0.0, result,
+        )
+
+    except Exception:
+        log.exception("=== _send_to_order failed ===")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # convenience constructor
 # ═══════════════════════════════════════════════════════════════════
 
@@ -240,4 +383,5 @@ def build_analysis(layer: DataLayer, *,
 __all__ = [
     "Analysis", "WarmupError", "build_analysis",
     "MIN_BARS_BY_TF", "WARMUP_DAYS_BY_TF", "DEFAULT_WARMUP_DAYS",
+    "run_analysis_thread",
 ]

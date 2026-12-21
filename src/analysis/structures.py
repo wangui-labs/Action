@@ -8,6 +8,7 @@ Listeners import from here and never touch the engines' internals.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 from enum import Enum
 
 
@@ -24,6 +25,12 @@ class EventKind(str, Enum):
     LEG_INVALIDATED          = "LegInvalidated"
     LEG_CLASSIFIED           = "LegClassified"
     MSS_DETECTED             = "MSSDetected"
+
+    CONSOLIDATION_PAIR_CHECKED = "ConsolidationPairChecked"
+    CONSOLIDATION_STARTED      = "ConsolidationStarted"
+    CONSOLIDATION_FORMED       = "ConsolidationFormed"
+    CONSOLIDATION_FAILED       = "ConsolidationFailed"
+    CONSOLIDATION_EXITED       = "ConsolidationExited"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -165,48 +172,110 @@ class LegClassifiedPayload:
 
 @dataclass(frozen=True)
 class MSSDetectedPayload:
-    # identity
+    """
+    One MSS observation — pending, confirmed, expired, or invalidated.
+
+    status values:
+        "pending"      the sweep happened — watching for a close past target
+        "confirmed"    a close passed the target
+        "expired"      7-day window passed without a break
+        "invalidated"  replaced by a newer candidate (same direction)
+    """
     symbol: str
     tf: str
     direction: str              # "bullish" | "bearish"
-    structure_level: str        # "internal" | "external"    ← ADD
+    structure_level: str        # "internal" (external later)
+    status: str                 # "pending" | "confirmed" | "expired" | "invalidated"
 
-    # reference — L1 (bullish: prior low; bearish: prior high)
     reference_price: float
     reference_index: int
     reference_unix: int
 
-    # trigger — L2 (bullish: the LL; bearish: the HH)
     trigger_price: float
     trigger_index: int
     trigger_unix: int
 
-    # break level — H1 (bullish: closest high before L2; bearish: closest low before H2)
-    break_level_price: float
-    break_level_index: int
-    break_level_unix: int
+    target_price: float
+    target_index: int
+    target_unix: int
 
-    # detection time
+    created_unix: int
     detected_unix: int
     detected_index: int
 
-    # confirmed?
-    confirmed: bool
-
-    # break details — populated when confirmed=True, None otherwise
-    break_price: float | None
-    break_index: int | None
-    break_unix: int | None
-    break_distance_atr: float | None
+    confirm_price: float | None
+    confirm_index: int | None
+    confirm_unix: int | None
     atr_at_break: float | None
-    body_atr: float | None                    # ← ADD
+    invalidated_reason: str | None
+
+
+@dataclass(frozen=True)
+class ConsolidationPayload:
+    """
+    One consolidation event — pair_checked, started, formed, failed, exited.
+
+    Flat, self-contained: no imports from data_structures.
+    Listeners import from here and never touch the logic internals.
+    """
+    # identity
+    symbol: str
+    tf: str
+    kind: str                       # "pair_checked" | "started" | "formed" | "failed" | "exited"
+
+    # pair identity
+    pair_index: int
+    pair_label: str
+
+    # range box
+    range_low: Optional[float] = None
+    range_high: Optional[float] = None
+    range_pips: Optional[float] = None
+
+    # anchor
+    anchor_index: Optional[int] = None
+    anchor_unix: Optional[int] = None
+
+    # pair_checked only
+    check_result: Optional[str] = None    # "accepted" | "width_reject" | "invalid_range"
+    reason: Optional[str] = None
+
+    # lifecycle state
+    state: Optional[str] = None            # candidate | confirmed | failed | exited
+    start_index: Optional[int] = None
+    start_unix: Optional[int] = None
+
+    # counts
+    candles_inside: int = 0
+    wick_out_count: int = 0
+    equilibrium_touches: int = 0
+    candles_outside_run: int = 0
+    outside_run_side: Optional[str] = None
+    bars_since_start: int = 0
+
+    # current location
+    last_price: Optional[float] = None
+    position: Optional[float] = None
+    zone: Optional[str] = None
+
+    # exit / failure
+    exit_index: Optional[int] = None
+    exit_unix: Optional[int] = None
+    exit_price: Optional[float] = None
+    exit_direction: Optional[str] = None
+    fail_reason: Optional[str] = None
+
+
+
+
+
 
 
 __all__ = [
     "EventKind",
     "SwingDetectedPayload", "CompressedSwingPayload",
     "CandidateLegStartedPayload", "CandidateLegExtendedPayload",
-    "EquilibriumProjectionPayload", "LegConfirmedPayload",
+    "EquilibriumProjectionPayload", "LegConfirmedPayload", "ConsolidationPayload",
     "LegInvalidatedPayload", "LegClassifiedPayload",
-    "MSSDetectedPayload",                            # ← ADD
+    "MSSDetectedPayload",
 ]

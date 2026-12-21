@@ -2,14 +2,31 @@
 """
 Entry point. Thin orchestrator — wiring lives in the modules it calls.
 
-    Connection → MarketWatch → bootstrap → Analysis → catch_up → wire → run
+    Connection → MarketWatch → bootstrap → [analysis thread] → run
+
+The analysis (catch-up + live wiring + decision + gate + order) runs in
+a background thread so the tick loop + SL worker start immediately.
+The thread target is `src.analysis.analysis.run_analysis_thread`.
+
+Threading contract:
+    • Main thread       — stages 6, 7, 8 (tick refreshes, SL worker, run_loop)
+    • Analysis thread   — run_analysis_thread: catch_up → wire → attach →
+                          decide → human_gate → order
+
+    feed.attach(conn) is the LAST live-wiring step — so poll_once does
+    not fire during catch-up. No live bars enter the window during
+    replay. bootstrap MUST use attach_live=False.
+
+DRY_RUN:
+    Set DRY_RUN = False to send real orders. While True, the human gate
+    prints the plan + prompts the operator — but returns False, so no
+    order is sent. Use True for the first runs.
 """
 from log import setup_logging
 setup_logging()
 
 import logging
 import threading
-import time
 
 from src.interface.connection import Connection
 from src.interface.marketwatch import MarketWatch
@@ -17,16 +34,17 @@ from src.interface.account import Account
 from src.interface.position import Position
 from src.interface.order import Order
 
-from src.pipeline.access import bootstrap, wire_analysis_arrival
+from src.pipeline.access import bootstrap
 from src.pipeline.window import DEPTH_BY_TF, validate
-from src.analysis.analysis import Analysis, MIN_BARS_BY_TF
-from src.analysis.printer import wire_printers
-from src.analysis.safe import SafeAnalysis
+from src.analysis.analysis import MIN_BARS_BY_TF, run_analysis_thread
 from src.logic.m_average import DEFAULT_PER_TF_CONFIG
 from src.worker.stop_loss import start as start_stop_loss
 
 
 log = logging.getLogger(__name__)
+
+# ── Execution flag — True = no orders sent (safe testing) ───
+DRY_RUN = True
 
 
 # ── Stage 0 — config sanity ─────────────────────────────────
@@ -62,24 +80,17 @@ layer = bootstrap(
 )
 
 
-# ── Stage 4 — analysis (silent during catch-up) ─────────────
-analysis = Analysis(layer)
-analysis.warm_up(strict=False)
-
-log.info("=== catch_up starting (FULL window, no gate) ===")
-t0 = time.time()
-n_events = analysis.catch_up()
-log.info("=== catch_up done  events=%d  elapsed=%.2fs ===",
-         n_events, time.time() - t0)
-
-wire_printers(analysis.bus, dump_catchup=True)
-
-
-# ── Stage 5 — wire live + attach feed ───────────────────────
-safe = SafeAnalysis(analysis)
-wire_analysis_arrival(layer, safe)
-layer.feed.attach(conn)
-log.info("feed attached    subscriptions=%d", len(layer.windows))
+# ── Stage 4/5 — analysis in the background (ONE LINE) ───────
+analysis_thread = threading.Thread(
+    target=run_analysis_thread,
+    kwargs=dict(
+        layer=layer, conn=conn, acc=acc, order=order,
+        symbol=SYMBOLS[0], dry_run=DRY_RUN,
+    ),
+    name="analysis",
+    daemon=True,
+)
+analysis_thread.start()
 
 
 # ── Stage 6 — wire refreshes ────────────────────────────────
@@ -101,3 +112,4 @@ except KeyboardInterrupt:
     pass
 finally:
     conn.disconnect()
+    stop.set()
