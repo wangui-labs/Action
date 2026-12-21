@@ -191,3 +191,454 @@ class Layer0:
             unix=int(as_of.timestamp()),
             payload=payload, trace_id="",
         ))
+
+## Bottom line
+
+After those Layer 1 improvements, you should mainly see **cleaner, more trustworthy consolidation events and easier debugging**—not a different consolidation strategy.
+
+Your pipeline is already correctly dependent on Layer 0. Layer 0 is the orchestrator: it runs fractals, legs, MSS, then calls Layer 1. This line is correct:
+
+```python
+self.layer_1 = Layer1(bus)
+```
+
+It gives Layer 0 one persistent Layer 1 instance, and Layer 1 then owns persistent consolidation trackers for each symbol/timeframe.
+
+---
+
+# What you are likely to see after the Layer 1 improvements
+
+## 1. Correct event timestamps
+
+Before the change, Layer 1 publishes with:
+
+```python
+unix=int(as_of.timestamp())
+```
+
+After the change, it should publish with:
+
+```python
+unix=ev.at_unix
+```
+
+Usually these will be the same. But using `ev.at_unix` is more accurate because that is the exact candle timestamp the consolidation tracker used.
+
+Example:
+
+```text
+15m candle closes at Unix 1735689600.
+The tracker emits CONSOLIDATION_FORMED.
+
+Published event Unix:
+before: as_of timestamp
+after:  ev.at_unix, the tracker event timestamp
+```
+
+This makes replay logs and event ordering more reliable.
+
+---
+
+## 2. Better traceability between analysis events
+
+Once you pass a `trace_id`, all events caused by the same closed bar can share it.
+
+Example:
+
+```text
+BarClosed: idx=200, unix=...
+trace_id=abc-123
+
+SwingHighConfirmed
+trace_id=abc-123
+
+CompressedSwingFormed
+trace_id=abc-123
+
+MSS candidate_created
+trace_id=abc-123
+
+Consolidation pair_checked
+trace_id=abc-123
+```
+
+Then when reviewing logs, you can see exactly which closed bar caused each event.
+
+Currently Layer 0 publishes all events with:
+
+```python
+trace_id=""
+```
+
+So first you need a real trace ID created higher in the pipeline—likely when the new closed candle/event enters analysis. Layer 1 can preserve it once it exists.
+
+---
+
+## 3. Easier tuning of consolidation rules
+
+If you move this:
+
+```python
+pip_size=1.0,
+max_range_pips=60.0,
+min_candles_inside=8,
+exit_hold_bars=2,
+max_candidate_bars=30,
+```
+
+into named config values, you will not see a behavior change right away.
+
+What you gain is safer later tuning.
+
+Instead of hunting inside `Layer1.step()`, you can change:
+
+```python
+CONSOLIDATION_MAX_RANGE_PIPS = 60.0
+```
+
+to:
+
+```python
+CONSOLIDATION_MAX_RANGE_PIPS = 80.0
+```
+
+Or tune 15m and 4h separately.
+
+Example future configuration:
+
+```python
+CONSOLIDATION_CONFIG_BY_TF = {
+    "15m": {
+        "max_range_pips": 60.0,
+        "min_candles_inside": 8,
+        "exit_hold_bars": 2,
+        "max_candidate_bars": 30,
+    },
+    "4h": {
+        "max_range_pips": 120.0,
+        "min_candles_inside": 8,
+        "exit_hold_bars": 2,
+        "max_candidate_bars": 42,
+    },
+}
+```
+
+That matters because `30` bars means very different elapsed time:
+
+```text
+15m: 30 bars = 7.5 hours
+4h:  30 bars = 5 days
+```
+
+---
+
+## 4. Easier answer to “are we currently consolidating?”
+
+If you add Layer 1 read-only access:
+
+```python
+active = layer_1.active_range("XAUUSDm", "15m")
+```
+
+you can inspect the tracker’s state without changing it.
+
+Examples:
+
+```python
+if active is None:
+    print("No active consolidation candidate.")
+
+elif active.is_confirmed:
+    print(
+        f"Confirmed box: "
+        f"{active.range_low} to {active.range_high}"
+    )
+
+else:
+    print(
+        f"Testing range: "
+        f"{active.range_low} to {active.range_high}, "
+        f"inside={active.candles_inside}/8"
+    )
+```
+
+This is useful to a later decision layer or dashboard/logging layer.
+
+---
+
+## 5. Earlier detection of pipeline mistakes
+
+Adding validation means Layer 1 can catch a mistake like this:
+
+```text
+Layer 0 says:
+symbol = XAUUSDm
+tf = 15m
+
+But bar says:
+symbol = EURUSD
+timeframe = 1h
+```
+
+Instead of processing incorrect data, Layer 1 logs a warning and skips it.
+
+You ideally never see these warnings. If you do, they reveal a real data-routing problem.
+
+---
+
+# How Layer 0 and Layer 1 work together
+
+Your understanding is right:
+
+> Layer 1 depends on Layer 0 to provide the current candle and the current swing pairs.
+
+The relationship is:
+
+```text
+Analysis
+  ↓
+Layer 0
+  ├── fractals
+  ├── legs
+  ├── MSS
+  └── Layer 1 consolidation
+```
+
+In code:
+
+```python
+self.layer_1 = Layer1(bus)
+```
+
+means:
+
+```text
+When Layer 0 is created, it creates one Layer 1 instance.
+Both use the same EventBus.
+```
+
+Then for each dirty timeframe at each time `t`, Layer 0 calls:
+
+```python
+self.layer_1.step(
+    symbol=symbol,
+    tf=tf,
+    as_of=as_of,
+    bar=bars[-1],
+    pairs=tuple(result.pairs),
+)
+```
+
+This is exactly the right place to call Layer 1.
+
+---
+
+# Why `self.layer_1 = Layer1(bus)` matters
+
+Layer 1 must remain alive between candles.
+
+If Layer 0 created a new Layer 1 every time it processed a candle, like this:
+
+```python
+Layer1(self.bus).step(...)
+```
+
+then every new bar would create a new consolidation tracker with:
+
+```text
+state = IDLE
+cursor = 0
+active range = None
+```
+
+It would forget everything:
+
+```text
+inside candle count
+active range
+outside-close run
+equilibrium touches
+previous pair cursor
+```
+
+Your current code avoids that problem:
+
+```python
+self.layer_1 = Layer1(bus)
+```
+
+Layer 1 persists, and it keeps its tracker dictionary:
+
+```python
+self._trackers[(symbol, tf)]
+```
+
+So the tracker remembers where it is between bar arrivals.
+
+---
+
+# Current Layer 0 order is sensible
+
+At every timeframe/bar, you currently do:
+
+```text
+1. analyze_full(bars)
+2. update fractal state and emit fractal events
+3. update leg state and emit leg events
+4. update MSS tracker
+5. update consolidation tracker
+```
+
+That is a logical order.
+
+```text
+Fractals first:
+    produce the current swing/structure information.
+
+Legs second:
+    use compressed swings.
+
+MSS third:
+    uses current compressed swings.
+
+Consolidation fourth:
+    uses current swing pairs.
+```
+
+Both MSS and consolidation are downstream consumers of the fractal output.
+
+---
+
+# Small integration improvement in Layer 0
+
+Layer 0 currently sends:
+
+```python
+as_of=as_of
+```
+
+to Layer 1, while the actual candle is:
+
+```python
+bar=bars[-1]
+```
+
+For clarity and time safety, the expected relationship should always be:
+
+```python
+bar.unix_time == int(as_of.timestamp())
+```
+
+During a multi-timeframe replay, this may not always be true depending on how `as_of` is chosen. The `as_of` time represents the global analysis time, while `bars[-1]` represents the latest closed bar for a particular timeframe.
+
+Example:
+
+```text
+Global time: 10:15
+15m latest closed bar: 10:15
+4h latest closed bar: 08:00
+```
+
+That is why using `ev.at_unix` from the tracker is better than publishing the global `as_of` timestamp.
+
+---
+
+# Recommended small Layer 0 update for trace IDs
+
+When calling Layer 1, later add:
+
+```python
+self.layer_1.step(
+    symbol=symbol,
+    tf=tf,
+    as_of=as_of,
+    bar=bars[-1],
+    pairs=tuple(result.pairs),
+    trace_id="",
+)
+```
+
+Then modify Layer 1 to preserve it.
+
+For now, leaving `trace_id=""` is functionally okay. It only limits auditability.
+
+---
+
+# One important performance note
+
+Your consolidation pipeline is stateful and efficient **after the `analyze_full(bars)` call**.
+
+However, Layer 0 still does this per dirty timeframe:
+
+```python
+result = analyze_full(bars, verbose=False)
+```
+
+During historical catch-up, `bars` is a growing slice:
+
+```text
+3 bars
+4 bars
+5 bars
+...
+full history
+```
+
+So fractal computation may still be a major catch-up cost.
+
+Consolidation itself is not repeatedly scanning all historical candles. It receives:
+
+```python
+one current bar
+one current pair list
+```
+
+and maintains state. That is good.
+
+But the production of:
+
+```python
+result.compressed
+result.pairs
+```
+
+still recalculates full fractal analysis on the current window every step.
+
+So, in simple terms:
+
+```text
+Consolidation has become incremental.
+Fractal analysis may still be batch-style during catch-up.
+MSS has also been changed toward incremental tracking.
+```
+
+The next performance focus after MSS is likely incremental fractal updating—not Layer 1.
+
+---
+
+# Expected final flow
+
+```text
+New closed candle at time t
+    ↓
+Data window adds candle
+    ↓
+Layer 0 processes only the affected timeframe
+    ↓
+Fractals update current nodes / compressed swings / pairs
+    ↓
+Leg state updates
+    ↓
+MSS tracker checks active MSS candidates
+    ↓
+Layer 1 consolidation tracker checks active range candidate
+    ↓
+EventBus publishes only new state transitions
+    ↓
+Later decision/order code may react to completed events
+```
+
+This is the correct forward-moving design for your application.
+
+
+                     
