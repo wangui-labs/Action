@@ -211,41 +211,107 @@ class MSSDetectedPayload:
 
 
 @dataclass(frozen=True)
+class CandleSnapshotPayload:
+    """
+    Flat, immutable OHLC copy for event logging.
+
+    This is intentionally separate from data_structures.CandleSnapshot.
+    analysis/structures.py remains a self-contained wire contract and does
+    not import logic or data-structure classes.
+    """
+    index: int
+    unix_time: int
+    open: float
+    high: float
+    low: float
+    close: float
+    tick_volume: int
+
+    def describe(self) -> str:
+        """Human-readable OHLC summary for logs."""
+        return (
+            f"idx={self.index} unix={self.unix_time} "
+            f"O={self.open:.5f} H={self.high:.5f} "
+            f"L={self.low:.5f} C={self.close:.5f} "
+            f"volume={self.tick_volume}"
+        )
+
+
+
+
+@dataclass(frozen=True)
 class ConsolidationPayload:
     """
     One consolidation event — pair_checked, started, formed, failed, exited.
 
-    Flat, self-contained: no imports from data_structures.
-    Listeners import from here and never touch the logic internals.
+    Flat and self-contained. This payload is what Layer 1 publishes onto
+    the EventBus and what printers/listeners consume.
+
+    Pair identity:
+        pair_index:
+            Temporary list position at the moment this pair was checked.
+
+        pair_id:
+            Stable identity based on actual source swing candles.
+
+            Example:
+                XAUUSDm:15m:262-263
+
+        pair_order:
+            Real chronological sequence.
+
+            Example:
+                swing_high -> swing_low
     """
-    # identity
+
+    # ── Event identity ────────────────────────────────────────
     symbol: str
     tf: str
-    kind: str                       # "pair_checked" | "started" | "formed" | "failed" | "exited"
+    kind: str
 
-    # pair identity
+    # ── Existing pair/list-position fields ────────────────────
     pair_index: int
     pair_label: str
 
-    # range box
+    # ── Stable actual pair identity ────────────────────────────
+    pair_id: str = ""
+    pair_order: str = ""
+
+    # ── Actual source swing: pair.start ────────────────────────
+    pair_start_index: Optional[int] = None
+    pair_start_unix: Optional[int] = None
+    pair_start_price: Optional[float] = None
+    pair_start_type: Optional[str] = None
+
+    # ── Actual source swing: pair.end / pair anchor ────────────
+    pair_end_index: Optional[int] = None
+    pair_end_unix: Optional[int] = None
+    pair_end_price: Optional[float] = None
+    pair_end_type: Optional[str] = None
+
+    # Optional permanent copies of source swing candles.
+    pair_start_candle: Optional[CandleSnapshotPayload] = None
+    pair_end_candle: Optional[CandleSnapshotPayload] = None
+
+    # ── Range box ──────────────────────────────────────────────
     range_low: Optional[float] = None
     range_high: Optional[float] = None
     range_pips: Optional[float] = None
 
-    # anchor
+    # ── Anchor ─────────────────────────────────────────────────
     anchor_index: Optional[int] = None
     anchor_unix: Optional[int] = None
 
-    # pair_checked only
-    check_result: Optional[str] = None    # "accepted" | "width_reject" | "invalid_range"
+    # ── pair_checked-only fields ───────────────────────────────
+    check_result: Optional[str] = None
     reason: Optional[str] = None
 
-    # lifecycle state
-    state: Optional[str] = None            # candidate | confirmed | failed | exited
+    # ── Lifecycle state ────────────────────────────────────────
+    state: Optional[str] = None
     start_index: Optional[int] = None
     start_unix: Optional[int] = None
 
-    # counts
+    # ── Counts ─────────────────────────────────────────────────
     candles_inside: int = 0
     wick_out_count: int = 0
     equilibrium_touches: int = 0
@@ -253,12 +319,12 @@ class ConsolidationPayload:
     outside_run_side: Optional[str] = None
     bars_since_start: int = 0
 
-    # current location
+    # ── Current price location ─────────────────────────────────
     last_price: Optional[float] = None
     position: Optional[float] = None
     zone: Optional[str] = None
 
-    # exit / failure
+    # ── Exit / failure ─────────────────────────────────────────
     exit_index: Optional[int] = None
     exit_unix: Optional[int] = None
     exit_price: Optional[float] = None
@@ -275,7 +341,9 @@ __all__ = [
     "EventKind",
     "SwingDetectedPayload", "CompressedSwingPayload",
     "CandidateLegStartedPayload", "CandidateLegExtendedPayload",
-    "EquilibriumProjectionPayload", "LegConfirmedPayload", "ConsolidationPayload",
+    "EquilibriumProjectionPayload", "LegConfirmedPayload",
     "LegInvalidatedPayload", "LegClassifiedPayload",
     "MSSDetectedPayload",
+    "CandleSnapshotPayload",
+    "ConsolidationPayload",
 ]
