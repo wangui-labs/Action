@@ -745,3 +745,1020 @@ __all__ = [
     "PRIOR_DAY_WEIGHT", "ROUND_WEIGHT", "EQUAL_EXTREME_WEIGHT",
     "DECAY_CURRENT_MAX", "DECAY_INTERMEDIATE_MAX", "DECAY_AGING_MAX",
 ]
+
+
+
+
+## BLUF
+
+Treat **liquidity** and **quads** as observation systems first—not direct trade-entry systems.
+
+```text
+Liquidity tracker:
+    identifies likely stop/interest areas;
+    records when price approaches, sweeps, rejects, or accepts through them.
+
+Quad tracker:
+    identifies where Gold is trading inside a fixed 1,000-point block;
+    records transitions, dwell time, compression, rejection, or expansion.
+
+Decision engine:
+    later combines confirmed liquidity behavior + MSS + consolidation + legs.
+```
+
+Do not let either module create orders until you have replay logs showing that the observations are useful.
+
+---
+
+# 1. What liquidity means in ICT-style logic
+
+There are two meanings of liquidity.
+
+## Real market liquidity
+
+Real liquidity is actual buy/sell interest available in the market:
+
+```text
+limit orders
+market orders
+order-book depth
+volume at price
+```
+
+Your OHLC candle data does **not** show the complete order book. Tick volume is not the same as actual resting liquidity.
+
+So you cannot truthfully say:
+
+```text
+"There were exactly 500 buy-stop orders above this high."
+```
+
+---
+
+## ICT-style liquidity
+
+In ICT-style analysis, “liquidity” usually means:
+
+> Price areas where traders are likely to have stops, entries, or pending breakout orders.
+
+These are **probable liquidity pools**, inferred from visible structure.
+
+Example:
+
+```text
+Several visible equal highs at 100.
+
+Possible orders above 100:
+    - stop losses from traders who sold near 100;
+    - buy-stop breakout entries;
+    - stop losses from traders who remain short.
+
+ICT-style name:
+    buy-side liquidity above 100.
+```
+
+The opposite:
+
+```text
+Several visible equal lows at 80.
+
+Possible orders below 80:
+    - stop losses from traders who bought near 80;
+    - sell-stop breakout entries;
+    - stop losses from long positions.
+
+ICT-style name:
+    sell-side liquidity below 80.
+```
+
+---
+
+# 2. Main liquidity forms to track
+
+## A. Buy-side liquidity — BSL
+
+Buy-side liquidity is usually above visible highs.
+
+```text
+Previous high
+Swing high
+Equal highs
+Session high
+Previous day high
+Previous week high
+```
+
+Example:
+
+```text
+High 1 = 100
+High 2 = 100.2
+High 3 = 99.9
+
+Liquidity pool:
+    approximately 100
+
+Direction:
+    above price
+
+Type:
+    buy-side liquidity
+```
+
+---
+
+## B. Sell-side liquidity — SSL
+
+Sell-side liquidity is usually below visible lows.
+
+```text
+Previous low
+Swing low
+Equal lows
+Session low
+Previous day low
+Previous week low
+```
+
+Example:
+
+```text
+Low 1 = 80
+Low 2 = 80.1
+Low 3 = 79.9
+
+Liquidity pool:
+    approximately 80
+
+Direction:
+    below price
+
+Type:
+    sell-side liquidity
+```
+
+---
+
+## C. Internal liquidity
+
+Internal liquidity is inside the current working range.
+
+Example:
+
+```text
+Range:
+    low = 80
+    high = 100
+
+Internal swing:
+    high = 92
+```
+
+The high at `92` is internal liquidity because it sits inside the larger `80–100` range.
+
+A break above `92` may matter for local/internal MSS, but it is less important than breaking above the range high at `100`.
+
+---
+
+## D. External liquidity
+
+External liquidity is outside the current larger range.
+
+Example:
+
+```text
+Range:
+    low = 80
+    high = 100
+
+Liquidity above range:
+    high = 105
+
+Liquidity below range:
+    low = 75
+```
+
+These are external targets.
+
+```text
+Above 100:
+    external buy-side liquidity.
+
+Below 80:
+    external sell-side liquidity.
+```
+
+Your internal/external MSS idea matches this concept well.
+
+---
+
+## E. Equal highs and equal lows
+
+Equal highs/lows are one of the clearest ICT-style liquidity observations.
+
+Example equal highs:
+
+```text
+High at index 100 = 100.00
+High at index 140 = 100.05
+High at index 180 = 99.98
+```
+
+If the allowed tolerance is `0.10`:
+
+```text
+All three are treated as an equal-high liquidity pool.
+```
+
+Store:
+
+```text
+pool price: 100.01
+side: buy-side
+touch count: 3
+source indexes: 100, 140, 180
+```
+
+The same logic applies to equal lows.
+
+---
+
+## F. Previous period highs and lows
+
+Useful fixed levels include:
+
+```text
+previous day high
+previous day low
+previous week high
+previous week low
+previous month high
+previous month low
+```
+
+Example:
+
+```text
+Previous day high = 4,620
+Current price = 4,590
+```
+
+That previous-day high is a potential buy-side liquidity target.
+
+These are useful because many participants see the same levels.
+
+---
+
+## G. Session highs and lows
+
+For intraday work, record:
+
+```text
+Asia session high/low
+London session high/low
+New York session high/low
+London opening range high/low
+New York opening range high/low
+```
+
+Example:
+
+```text
+Asia high = 4,600
+Asia low  = 4,570
+
+London pushes above 4,600,
+then closes back below 4,600.
+```
+
+That can be recorded as a possible buy-side liquidity sweep.
+
+Session definitions must be explicit and use your candle Unix time / timezone rules consistently.
+
+---
+
+## H. Swing liquidity
+
+Your existing fractal system already gives you this.
+
+```text
+Fractal swing high:
+    possible buy-side liquidity above it.
+
+Fractal swing low:
+    possible sell-side liquidity below it.
+```
+
+Use compressed swings for cleaner levels:
+
+```python
+result.compressed
+```
+
+Do not build liquidity pools from every raw candle high/low.
+
+---
+
+## I. Inducement
+
+In ICT-style language, inducement is a smaller obvious structure point that may attract traders before price moves toward a larger liquidity target.
+
+Example:
+
+```text
+Major high: 100
+Smaller internal high: 92
+Current price: 88
+```
+
+Price may break `92`, attract breakout buyers, then continue toward or reverse from the larger high near `100`.
+
+This is a useful concept, but it is subjective. Do not make it a trade rule until you can define it clearly in data.
+
+For now, record it as:
+
+```text
+internal swing liquidity
+```
+
+rather than trying to label every internal high as inducement.
+
+---
+
+## J. Liquidity sweep / raid
+
+A liquidity sweep happens when price trades through a known level.
+
+Example bullish reversal context:
+
+```text
+Sell-side liquidity level: 80
+
+Candle:
+    open  = 83
+    high  = 84
+    low   = 77
+    close = 82
+```
+
+Price traded below `80`:
+
+```text
+low = 77
+```
+
+But closed back above `80`:
+
+```text
+close = 82
+```
+
+This can be recorded as:
+
+```text
+sell-side liquidity swept
+```
+
+It is not automatically a BUY signal.
+
+You still want later confirmation, such as:
+
+```text
+bullish MSS
+or
+upward consolidation exit
+or
+strong displacement through a swing high
+```
+
+---
+
+## K. Liquidity acceptance versus rejection
+
+This is very important.
+
+### Sweep and rejection
+
+```text
+Liquidity low = 80
+
+Candle low = 77
+Candle close = 82
+```
+
+Price went below the level but returned above it.
+
+Possible interpretation:
+
+```text
+sell-side liquidity sweep / rejection
+```
+
+### Break and acceptance
+
+```text
+Liquidity low = 80
+
+Candle 1 close = 78
+Candle 2 close = 76
+```
+
+Price breaks below and holds below.
+
+Possible interpretation:
+
+```text
+sell-side liquidity taken;
+price accepted below the level;
+bearish continuation may be active.
+```
+
+Your consolidation logic already uses a similar rule:
+
+```text
+two same-side closes outside a range
+```
+
+You can reuse that thinking for liquidity acceptance.
+
+---
+
+# 3. How to measure liquidity with your current system
+
+Create a `LiquidityLevel` object.
+
+```python
+@dataclass(frozen=True)
+class LiquidityLevel:
+    level_id: str
+
+    symbol: str
+    tf: str
+
+    side: str                    # "buy_side" | "sell_side"
+    source_type: str             # "swing_high" | "swing_low" | "equal_highs" | ...
+
+    price: float
+    tolerance: float
+
+    source_indexes: tuple[int, ...]
+    source_unix_times: tuple[int, ...]
+
+    touch_count: int
+    created_unix: int
+
+    state: str                   # active | swept | accepted | expired
+    swept_index: int | None = None
+    swept_unix: int | None = None
+    swept_price: float | None = None
+```
+
+Example:
+
+```python
+LiquidityLevel(
+    level_id="XAUUSDm:15m:equal_highs:4200",
+    symbol="XAUUSDm",
+    tf="15m",
+    side="buy_side",
+    source_type="equal_highs",
+    price=4620.0,
+    tolerance=0.50,
+    source_indexes=(4100, 4150, 4200),
+    source_unix_times=(..., ..., ...),
+    touch_count=3,
+    created_unix=...,
+    state="active",
+)
+```
+
+---
+
+# 4. Suggested liquidity event lifecycle
+
+```text
+ACTIVE
+    ↓
+TOUCHED
+    ↓
+SWEPT
+    ├── rejected back inside / below level
+    └── accepted beyond level
+```
+
+Suggested event kinds:
+
+```text
+liquidity_level_created
+liquidity_level_touched
+liquidity_swept
+liquidity_rejected
+liquidity_accepted
+liquidity_expired
+```
+
+Example bullish sequence:
+
+```text
+Sell-side liquidity identified at 4,570.
+    ↓
+Price trades to 4,564.
+    ↓
+Price closes back above 4,570.
+    ↓
+Liquidity rejected.
+    ↓
+Bullish MSS confirms above internal swing high.
+    ↓
+Potential BUY decision evidence.
+```
+
+---
+
+# 5. How liquidity should support decisions
+
+Liquidity should not independently decide:
+
+```text
+BUY
+SELL
+```
+
+It should improve or weaken the confidence of another confirmed event.
+
+Example BUY evidence:
+
+```text
+Sell-side liquidity swept below 4,570.
+Price closed back above 4,570.
+Bullish MSS confirmed.
+15m consolidation exited upward.
+```
+
+Possible decision output:
+
+```text
+BUY
+reason:
+    sell-side liquidity sweep + bullish MSS + upward consolidation exit
+```
+
+Example where you should avoid a BUY:
+
+```text
+Sell-side liquidity at 4,570.
+Price closes below 4,570 twice.
+No bullish MSS.
+No upward consolidation exit.
+```
+
+Possible decision output:
+
+```text
+WAIT
+reason:
+    sell-side liquidity was accepted below; no bullish reversal confirmation
+```
+
+---
+
+# 6. Your quads system: what it is
+
+Your quad idea is not standard ICT terminology. It is a separate Gold-specific geometric framework.
+
+That is acceptable—but treat it as a **custom XAUUSD hypothesis**, not as established ICT doctrine.
+
+Your current design divides every 1,000-price block into four unequal zones:
+
+```text
+Q1: 0–200
+Q2: 200–500
+Q3: 500–800
+Q4: 800–1000
+```
+
+Example for Gold price between `4,000` and `5,000`:
+
+```text
+Q1: 4,000–4,200
+Q2: 4,200–4,500
+Q3: 4,500–4,800
+Q4: 4,800–5,000
+```
+
+Your quad system then asks:
+
+```text
+Did Gold enter a new quadrant?
+Did it expand into the next quadrant?
+Did it return to the prior quadrant?
+Did it compress around a boundary?
+Did it oscillate around a level?
+Did it reach a directional Fibonacci zone?
+```
+
+That can become useful context for Gold analysis.
+
+---
+
+# 7. Key issues to fix before using quads
+
+## A. Do not define a second `Candle`
+
+Your quad file currently defines:
+
+```python
+@dataclass
+class Candle:
+```
+
+Do not do that.
+
+Use the project-wide Candle:
+
+```python
+from src.data_structures.structures import Candle
+```
+
+Your existing Candle already provides:
+
+```text
+index
+symbol
+timeframe
+unix_time
+utc_time
+ny_time
+open
+high
+low
+close
+tick_volume
+```
+
+This lets quads connect cleanly to Layer 0, events, logs, and replay.
+
+---
+
+## B. Fix the Fibonacci key typo
+
+Current:
+
+```python
+"30Z%": 0.30
+```
+
+Fix:
+
+```python
+"30%": 0.30
+```
+
+---
+
+## C. Remove or use unused configuration
+
+Current:
+
+```python
+BOUNDARIES = (0, 200, 500, 800)
+MAPPING = {0: 200, 200: 300, 500: 300, 800: 200}
+```
+
+`MAPPING` is currently not used.
+
+Either remove it or use it to define quadrant widths consistently.
+
+A clearer configuration is:
+
+```python
+QUADRANT_BOUNDARIES = (0, 200, 500, 800, 1000)
+```
+
+Then derive the ranges:
+
+```text
+Q1: 0–200
+Q2: 200–500
+Q3: 500–800
+Q4: 800–1000
+```
+
+Keep the boundaries in one place.
+
+---
+
+## D. Fix Pattern C documentation
+
+Pattern C says:
+
+```text
+±20% of the key level
+```
+
+But the code does this:
+
+```python
+offset = current_quadrant.range * 0.20
+```
+
+That is:
+
+> ±20% of the quadrant width around the key level.
+
+That is the correct documentation.
+
+---
+
+## E. Pattern D needs validation before production
+
+Pattern D currently tightens its range dynamically using the latest price.
+
+That may create a range that follows price too closely rather than measuring genuine compression.
+
+Example concern:
+
+```text
+Price moves from 4,600 to 4,610.
+Dynamic bounds tighten around 4,610.
+
+Price moves to 4,620.
+The old dynamic range is now very tight,
+so price may look like it broke out simply because the range moved.
+```
+
+Do not use Pattern D as a decision trigger yet.
+
+First log:
+
+```text
+initial range
+dynamic range
+bar count
+inside count
+outside streak
+final direction
+what happened after exit
+```
+
+Then compare it against your new consolidation tracker.
+
+---
+
+## F. Pattern E has directional logic to test
+
+Pattern E uses conditions such as:
+
+```python
+if price >= mid_level:
+```
+
+and:
+
+```python
+if price <= reset_zone:
+```
+
+Those conditions may not behave correctly for both upward and downward directional Fibonacci ranges.
+
+Test upward and downward examples separately before using it.
+
+---
+
+# 8. Two-day plan of action
+
+## Day 1 — Define and log liquidity observations
+
+### Goal
+
+Build a simple liquidity tracker that produces facts, not trades.
+
+### Work
+
+1. Create:
+
+```text
+src/logic/liquidity.py
+```
+
+2. Use existing compressed swings:
+
+```python
+result.compressed
+```
+
+3. Start with only four liquidity sources:
+
+```text
+swing highs
+swing lows
+equal highs
+equal lows
+```
+
+4. Create events:
+
+```text
+liquidity_level_created
+liquidity_swept
+liquidity_rejected
+liquidity_accepted
+```
+
+5. Use closed candles only.
+
+6. Store:
+
+```text
+symbol
+timeframe
+level price
+side
+source swing indexes
+source Unix times
+touch count
+sweep candle index/Unix
+state
+```
+
+### Do not add yet
+
+```text
+session highs/lows
+previous day/week levels
+order blocks
+fair value gaps
+inducement classification
+trade entries
+```
+
+### Day 1 success condition
+
+You can read a log entry like:
+
+```text
+sell-side liquidity created:
+  XAUUSDm / 15m
+  level=4570.00
+  source=swing lows
+  source indexes=300, 340
+  touch count=2
+
+sell-side liquidity swept:
+  sweep candle index=360
+  low=4565.00
+  close=4574.00
+
+liquidity rejected:
+  candle closed back above 4570.00
+```
+
+---
+
+## Day 2 — Refactor quads into your pipeline language
+
+### Goal
+
+Make quads compatible with your shared Candle, rolling Window, replay, and logging system.
+
+### Work
+
+1. Move quad logic into:
+
+```text
+src/logic/quads.py
+```
+
+2. Remove the local `Candle` dataclass.
+
+3. Import the shared Candle:
+
+```python
+from src.data_structures.structures import Candle
+```
+
+4. Fix:
+
+```python
+"30Z%" → "30%"
+```
+
+5. Replace unused configuration with one source of truth:
+
+```python
+QUADRANT_BOUNDARIES = (0, 200, 500, 800, 1000)
+```
+
+6. Build only a basic `QuadTracker` first:
+
+```text
+current quadrant
+previous quadrant
+quadrant change
+entry Unix time
+dwell time
+direction of transition
+```
+
+7. Emit simple events:
+
+```text
+quadrant_entered
+quadrant_exited
+quadrant_returned
+```
+
+8. Log results across six months of Gold data.
+
+### Do not add all patterns immediately
+
+Start with:
+
+```text
+quad transition
+dwell time
+return to prior quadrant
+```
+
+Then compare what actually happens.
+
+---
+
+# 9. Day 3, if Day 1 and Day 2 results look useful
+
+Compare observations instead of trading them.
+
+Build a report that asks:
+
+```text
+When Gold sweeps sell-side liquidity:
+    how often does bullish MSS follow?
+
+When Gold exits a consolidation upward:
+    how often does it enter/hold the next quad?
+
+When Gold enters Q3:
+    how often does it return to Q2?
+
+When a liquidity sweep happens near a quad boundary:
+    does it produce stronger MSS/consolidation outcomes?
+```
+
+This is how you decide whether quads add useful information beyond your existing:
+
+```text
+fractals
+legs
+MSS
+consolidation
+```
+
+---
+
+# Recommended future decision use
+
+Eventually, a strong BUY setup could look like:
+
+```text
+1. Sell-side liquidity is identified below a swing low.
+2. Price sweeps below that liquidity.
+3. Price rejects back above the level.
+4. Bullish MSS confirms.
+5. Consolidation exits upward.
+6. Gold is in a favorable quad/zone.
+7. Risk/reward is valid.
+```
+
+But build it in this order:
+
+```text
+liquidity observation
+→ liquidity event logging
+→ historical outcome review
+→ quad observation
+→ comparison report
+→ strategy signal
+→ decision score
+```
+
+Do not begin with:
+
+```text
+quad entered → BUY
+```
+
+or:
+
+```text
+liquidity sweep → BUY
+```
+
+Those are observations. MSS, consolidation, and later decision rules provide the confirmation.
+
+
+
+
+
+
+
+
