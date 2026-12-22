@@ -1,7 +1,7 @@
 {
     "workbench.startupEditor": "none",
     "terminal.integrated.enableMultiLinePasteWarning": "never",
-    "workbench.iconTheme": "material-icon-theme",
+    "workbench.iconTheme": "vira-icons-anthracite",
     "security.workspace.trust.untrustedFiles": "open",
     "git.autofetch": true,
     "files.autoSave": "afterDelay",
