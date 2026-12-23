@@ -43,26 +43,31 @@ RULES
 ─────
 1. Pairs are checked in chronological order.
 
-2. A pair whose range is wider than max_range_pips is rejected before
-   candle-level consolidation calculations begin.
+2. A pair whose range is narrower than min_range_pips is rejected before
+   candle-level consolidation calculations begin (reason:
+   range_below_minimum).
 
-3. Candle counting starts on the first candle after the pair anchor.
+3. A pair whose range is wider than max_range_pips is rejected before
+   candle-level consolidation calculations begin (reason:
+   range_exceeds_maximum).
 
-4. A body-inside candle satisfies:
+4. Candle counting starts on the first candle after the pair anchor.
+
+5. A body-inside candle satisfies:
 
        range_low <= min(open, close)
        max(open, close) <= range_high
 
-5. A candidate becomes a confirmed consolidation after
+6. A candidate becomes a confirmed consolidation after
    min_candles_inside body-inside candles. Default: 8.
 
-6. A wick outside the box does not break the range when the candle body
+7. A wick outside the box does not break the range when the candle body
    remains inside. Wick-outs are recorded separately.
 
-7. A breakout requires exit_hold_bars consecutive closes outside the same
+8. A breakout requires exit_hold_bars consecutive closes outside the same
    side of the range. Default: 2.
 
-8. A candidate must receive at least min_bars_before_early_exit candles
+9. A candidate must receive at least min_bars_before_early_exit candles
    before it can fail early. Default: 3.
 
    This prevents:
@@ -71,8 +76,8 @@ RULES
        → two immediate outside candles
        → failed before the candidate had a reasonable chance to develop
 
-9. Only one pair/range is active at a time. Newer pairs wait until the
-   active pair forms and exits, or fails.
+10. Only one pair/range is active at a time. Newer pairs wait until the
+    active pair forms and exits, or fails.
 
 EVENT KINDS
 ───────────
@@ -80,7 +85,8 @@ pair_checked
     The actual SwingPair was screened.
 
     accepted
-    width_reject
+    width_reject          (reason: range_exceeds_maximum)
+    width_reject          (reason: range_below_minimum)
     invalid_range
 
 started
@@ -122,6 +128,7 @@ log = logging.getLogger(__name__)
 # Configuration defaults
 # ═══════════════════════════════════════════════════════════════════
 
+DEFAULT_MIN_RANGE_PIPS = 0.0
 DEFAULT_MAX_RANGE_PIPS = 60.0
 DEFAULT_MIN_CANDLES_INSIDE = 8
 DEFAULT_EXIT_HOLD_BARS = 2
@@ -175,6 +182,7 @@ class ConsolidationTracker:
         symbol: str,
         tf: str,
         pip_size: float = 1.0,
+        min_range_pips: float = DEFAULT_MIN_RANGE_PIPS,
         max_range_pips: float = DEFAULT_MAX_RANGE_PIPS,
         min_candles_inside: int = DEFAULT_MIN_CANDLES_INSIDE,
         exit_hold_bars: int = DEFAULT_EXIT_HOLD_BARS,
@@ -186,8 +194,16 @@ class ConsolidationTracker:
         if pip_size <= 0:
             raise ValueError("pip_size must be greater than zero")
 
+        if min_range_pips < 0:
+            raise ValueError("min_range_pips must not be negative")
+
         if max_range_pips <= 0:
             raise ValueError("max_range_pips must be greater than zero")
+
+        if min_range_pips >= max_range_pips:
+            raise ValueError(
+                "min_range_pips must be strictly less than max_range_pips"
+            )
 
         if min_candles_inside <= 0:
             raise ValueError("min_candles_inside must be greater than zero")
@@ -206,6 +222,7 @@ class ConsolidationTracker:
         self.symbol = symbol
         self.tf = tf
         self.pip_size = pip_size
+        self.min_range_pips = min_range_pips
         self.max_range_pips = max_range_pips
         self.min_candles_inside = min_candles_inside
         self.exit_hold_bars = exit_hold_bars
@@ -381,6 +398,25 @@ class ConsolidationTracker:
                         end_snapshot=end_snapshot,
                         check_result="invalid_range",
                         reason="range_high_not_above_range_low",
+                    )
+                )
+
+                self._mark_pair_handled(pair)
+                continue
+
+            # ── Reject too-narrow pair before candle calculations ──
+            if range_pips < self.min_range_pips:
+                events.append(
+                    self._pair_checked_event(
+                        bar=bar,
+                        pair=pair,
+                        pair_position=pair_position,
+                        pair_label=pair_label,
+                        range_pips=range_pips,
+                        start_snapshot=start_snapshot,
+                        end_snapshot=end_snapshot,
+                        check_result="width_reject",
+                        reason="range_below_minimum",
                     )
                 )
 
@@ -1037,6 +1073,7 @@ def make_tracker(
     tf: str,
     *,
     pip_size: float = 1.0,
+    min_range_pips: float = DEFAULT_MIN_RANGE_PIPS,
     max_range_pips: float = DEFAULT_MAX_RANGE_PIPS,
     min_candles_inside: int = DEFAULT_MIN_CANDLES_INSIDE,
     exit_hold_bars: int = DEFAULT_EXIT_HOLD_BARS,
@@ -1050,6 +1087,7 @@ def make_tracker(
         symbol=symbol,
         tf=tf,
         pip_size=pip_size,
+        min_range_pips=min_range_pips,
         max_range_pips=max_range_pips,
         min_candles_inside=min_candles_inside,
         exit_hold_bars=exit_hold_bars,
@@ -1065,5 +1103,157 @@ __all__ = [
     "DEFAULT_MAX_RANGE_PIPS",
     "DEFAULT_MIN_BARS_BEFORE_EARLY_EXIT",
     "DEFAULT_MIN_CANDLES_INSIDE",
+    "DEFAULT_MIN_RANGE_PIPS",
     "make_tracker",
 ]
+
+
+
+
+
+
+
+"""
+==============================================================================
+CONSOLIDATION SWING-PAIR TIME-IN-RANGE  (15m and 4h)
+total pairs measured: 3590
+==============================================================================
+
+──────────────────────────────────────────────────────────────────────────────
+TIMEFRAME 15m   pairs=3374
+──────────────────────────────────────────────────────────────────────────────
+  candles_inside (regular TF candles fully inside range):
+    min=0  p25=0.0  median=1.0  p75=4.0  p90=10.0  max=197  mean=3.88
+  pair width (|high - low| price units):
+    min=0.01  p25=8.85  median=13.21  p75=20.19  max=136.88
+  sweet-spot table (width bucket -> median candles_inside):
+    width_band       pairs   med_inside   mean_inside   med_bars   closed%
+        0-50       3295          1.0          3.24         3.0    100.0%
+       50-100        73         18.0         29.29        21.0    100.0%
+      100-150         6          8.5         46.83        11.5    100.0%
+  low->high: n=1776  med_inside=1.0  max_inside=126  med_width=13.02
+  high->low: n=1598  med_inside=1.0  max_inside=197  med_width=13.40
+
+──────────────────────────────────────────────────────────────────────────────
+TIMEFRAME 4h   pairs=216
+──────────────────────────────────────────────────────────────────────────────
+  candles_inside (regular TF candles fully inside range):
+    min=0  p25=0.0  median=1.0  p75=3.0  p90=8.0  max=43  mean=3.25
+  pair width (|high - low| price units):
+    min=3.40  p25=42.16  median=58.65  p75=87.52  max=239.05
+  sweet-spot table (width bucket -> median candles_inside):
+    width_band       pairs   med_inside   mean_inside   med_bars   closed%
+        0-50         85          0.0          0.61         1.0    100.0%
+       50-100        97          2.0          3.09         4.0    100.0%
+      100-150        23          5.0          7.30         7.0    100.0%
+      150-200         6          9.5         15.17        11.0    100.0%
+      200-300         5          6.0         18.20         7.0    100.0%
+  low->high: n=121  med_inside=1.0  max_inside=43  med_width=60.13
+  high->low: n=95  med_inside=1.0  max_inside=17  med_width=55.19
+
+
+  
+10 buckets for the 15 minutes timeframe
+
+==============================================================================
+CONSOLIDATION SWING-PAIR TIME-IN-RANGE  (15m and 4h)
+total pairs measured: 991
+==============================================================================
+
+──────────────────────────────────────────────────────────────────────────────
+TIMEFRAME 15m   pairs=934
+──────────────────────────────────────────────────────────────────────────────
+  candles_inside:
+    min=0  p25=0.0  median=1.0  p75=4.0  p90=12.0  max=84  mean=4.37
+  pair width:
+    min=0.01  p25=8.42  median=12.49  p75=19.91  max=95.19
+
+  FINE BUCKETS 0-100 (10-unit steps):
+    width_band     pairs   med_in   mean_in   p75_in   med_bars   closed%
+      0-10       327      0.0      0.93       1.0        2.0    100.0%
+     10-20       375      1.0      2.86       3.0        3.0    100.0%
+     20-30       134      4.0      7.87      11.8        6.0    100.0%
+     30-40        55      8.0     13.80      21.5       10.0    100.0%
+     40-50        16      2.0     12.25      12.8        5.5    100.0%
+     50-60        13     15.0     21.46      35.0       19.0    100.0%
+     60-70         6     10.0     15.17      24.5       11.5    100.0%
+     70-80         4     23.0     27.75      38.8       25.0    100.0%
+     80-90         3     41.0     42.33      53.5       44.0    100.0%
+     90-100        1     84.0     84.00      84.0       86.0    100.0%
+
+  TAIL BUCKETS >100:
+    width_band     pairs   med_in   mean_in   p75_in   med_bars   closed%
+
+  RECOMMENDED for 15m: sweet spot = 90-100  (median candles_inside=84.0, n=1)
+  low->high: n=504  med_inside=1.0  max_inside=84  med_width=12.23
+  high->low: n=430  med_inside=1.0  max_inside=48  med_width=13.21
+
+==============================================================================
+CONSOLIDATION SWING-PAIR TIME-IN-RANGE  (15m and 4h)
+total pairs measured: 1194
+minimum inside candles required: 8
+==============================================================================
+
+──────────────────────────────────────────────────────────────────────────────
+TIMEFRAME 15m   pairs=1125
+──────────────────────────────────────────────────────────────────────────────
+  candles_inside:
+    min=0  p25=0.0  median=1.0  p75=4.0  p90=12.0  max=84  mean=4.32
+  pair width:
+    min=0.01  p25=8.64  median=12.68  p75=20.15  max=95.19
+
+  FOCUSED BUCKETS for 15m (25-75, step 10):
+    width_band       pairs   med_in   mean_in   p75_in   med_bars   >=MIN%   closed%
+       25-35         103      6.0     10.14      13.0        8.0    42.7%   100.0%
+       35-45          38      5.0     12.71      14.5        7.0    39.5%   100.0%
+       45-55          19      8.0     16.37      28.5       12.0    52.6%   100.0%
+       55-65           6     18.5     29.33      51.2       22.0    83.3%   100.0%
+       65-75           8     22.0     25.12      32.2       25.0    75.0%   100.0%
+
+  RECOMMENDED for 15m: 65-75  (median_inside=22.0, pairs_meeting_8+=75.0%, n=8)
+
+  CONTEXT (whole distribution):
+    width_band       pairs   med_in   mean_in   >=MIN%
+        0-25         945      1.0      2.55     9.8%
+       25-50         150      6.0     11.09    42.0%
+       50-75          24     15.5     23.00    70.8%
+       75-100          6     33.5     39.50    83.3%
+
+──────────────────────────────────────────────────────────────────────────────
+TIMEFRAME 4h   pairs=69
+──────────────────────────────────────────────────────────────────────────────
+  candles_inside:
+    min=0  p25=0.0  median=1.0  p75=4.0  p90=13.0  max=35  mean=4.13
+  pair width:
+    min=10.06  p25=42.66  median=64.31  p75=94.43  max=167.06
+
+  FOCUSED BUCKETS for 4h (75-150, step 5):
+    width_band       pairs   med_in   mean_in   p75_in   med_bars   >=MIN%   closed%
+       75-80           2      2.0      2.00       3.0        5.0     0.0%   100.0%
+       80-85           4      3.5      3.75       5.5        6.0     0.0%   100.0%
+       85-90           3      2.0      7.00       9.5        3.0    33.3%   100.0%
+       90-95           3     12.0     12.33      15.0       17.0    66.7%   100.0%
+       95-100          4      6.5      6.75      11.5       10.0    50.0%   100.0%
+      100-105          2      0.5      0.50       0.8        1.5     0.0%   100.0%
+      105-110          0        -         -         -          -        -        -
+      110-115          1     14.0     14.00      14.0       18.0   100.0%   100.0%
+      115-120          3     10.0      8.00      11.5       12.0    66.7%   100.0%
+      120-125          3      5.0     10.33      13.5        8.0    33.3%   100.0%
+      125-130          0        -         -         -          -        -        -
+      130-135          0        -         -         -          -        -        -
+      135-140          0        -         -         -          -        -        -
+      140-145          0        -         -         -          -        -        -
+      145-150          0        -         -         -          -        -        -
+
+  RECOMMENDED for 4h: 110-115  (median_inside=14.0, pairs_meeting_8+=100.0%, n=1)
+
+  CONTEXT (whole distribution):
+    width_band       pairs   med_in   mean_in   >=MIN%
+        0-25           4      0.0      0.25     0.0%
+       25-50          20      0.0      0.45     0.0%
+       50-75          17      1.0      1.71     5.9%
+       75-100         16      4.5      6.50    31.2%
+      100-150          9      5.0      7.78    44.4%
+      150-200          3     33.0     24.00    66.7%
+
+"""
