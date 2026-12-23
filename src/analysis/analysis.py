@@ -612,11 +612,13 @@ def run_analysis_thread(
 
     Sequence:
         1. Construct Analysis with empty rolling Windows.
-        2. Replay full historical sources oldest → newest.
-        3. Windows slide naturally once each reaches configured depth.
-        4. Layer0 / Layer1 trackers carry their state across the replay.
-        5. Verify post-replay Window readiness.
-        6. Attach event printers.
+        2. Attach event printers BEFORE replay so every replayed event is
+           written to log.log / legs.log / mss.log / consolidation.log as
+           it is published.
+        3. Replay full historical sources oldest → newest.
+        4. Windows slide naturally once each reaches configured depth.
+        5. Layer0 / Layer1 trackers carry their state across the replay.
+        6. Verify post-replay Window readiness.
         7. Subscribe Windows to future live bars and seed indexes.
         8. Subscribe current closed-bar analysis.
         9. Attach the live feed exactly once.
@@ -650,6 +652,21 @@ def run_analysis_thread(
 
         analysis = Analysis(layer)
 
+        # ── Printers attach BEFORE replay ──────────────────────
+        # dump_catchup=False: the bus is empty at this point, there is
+        # nothing buffered to dump.
+        # subscribe=True: every event published during catch_up() is
+        # written to the four files as it happens, in chronological order.
+        wire_printers(
+            analysis.bus,
+            dump_catchup=False,
+            subscribe=True,
+        )
+
+        log.info(
+            "printers attached (subscribe=True) before catch_up"
+        )
+
         log.info(
             "=== catch_up starting "
             "(rolling historical replay; closed candles only) ==="
@@ -669,12 +686,10 @@ def run_analysis_thread(
         # rolling context at the newest historical closed time.
         analysis.warm_up(strict=False)
 
-        # Printers are attached after replay so they do not flood the
-        # terminal while the six-month rolling replay is running.
-        wire_printers(
-            analysis.bus,
-            dump_catchup=True,
-        )
+        # NOTE: Do NOT call wire_printers again here.
+        # A second call with subscribe=True would create a second set of
+        # live printer objects subscribed to the same bus, and every event
+        # would then be written twice to each file.
 
         # Historical replay controlled Window.push() directly. Now hand
         # future Window updates to the real live feed.
