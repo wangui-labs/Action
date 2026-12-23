@@ -57,7 +57,6 @@ CONSOLIDATION_TFS: frozenset[str] = frozenset({"15m", "4h"})
 # ═══════════════════════════════════════════════════════════════════
 
 CONSOLIDATION_PIP_SIZE = 1.0
-CONSOLIDATION_MAX_RANGE_PIPS = 60.0
 CONSOLIDATION_MIN_CANDLES_INSIDE = 8
 CONSOLIDATION_EXIT_HOLD_BARS = 2
 CONSOLIDATION_MAX_CANDIDATE_BARS = 30
@@ -66,6 +65,29 @@ CONSOLIDATION_MAX_CANDIDATE_BARS = 30
 CONSOLIDATION_MIN_BARS_BEFORE_EARLY_EXIT = (
     DEFAULT_MIN_BARS_BEFORE_EARLY_EXIT
 )
+
+# ── Per-timeframe width bounds ──────────────────────────────────────
+#
+# Calibrated from the swing-pair time-in-range regression:
+#
+#   15m : 25-75  — permissive first pass covering all good 15m bands.
+#   4h  : 76-160 — covers the full 4h signal window.
+#
+# Width values are in the same price-distance units the tracker reports
+# as `range_pips` (pip_size = 1.0 here, so price units == range_pips).
+CONSOLIDATION_MIN_RANGE_PIPS_BY_TF: dict[str, float] = {
+    "15m": 25.0,
+    "4h":  76.0,
+}
+
+CONSOLIDATION_MAX_RANGE_PIPS_BY_TF: dict[str, float] = {
+    "15m": 75.0,
+    "4h":  160.0,
+}
+
+# Fallbacks for any timeframes added in the future.
+CONSOLIDATION_DEFAULT_MIN_RANGE_PIPS = 0.0
+CONSOLIDATION_DEFAULT_MAX_RANGE_PIPS = 60.0
 
 
 class Layer1:
@@ -87,11 +109,21 @@ class Layer1:
         symbol: str,
         tf: str,
     ) -> ConsolidationTracker:
+        min_range = CONSOLIDATION_MIN_RANGE_PIPS_BY_TF.get(
+            tf,
+            CONSOLIDATION_DEFAULT_MIN_RANGE_PIPS,
+        )
+        max_range = CONSOLIDATION_MAX_RANGE_PIPS_BY_TF.get(
+            tf,
+            CONSOLIDATION_DEFAULT_MAX_RANGE_PIPS,
+        )
+
         return ConsolidationTracker(
             symbol=symbol,
             tf=tf,
             pip_size=CONSOLIDATION_PIP_SIZE,
-            max_range_pips=CONSOLIDATION_MAX_RANGE_PIPS,
+            min_range_pips=min_range,
+            max_range_pips=max_range,
             min_candles_inside=CONSOLIDATION_MIN_CANDLES_INSIDE,
             exit_hold_bars=CONSOLIDATION_EXIT_HOLD_BARS,
             max_candidate_bars=CONSOLIDATION_MAX_CANDIDATE_BARS,
@@ -388,9 +420,12 @@ __all__ = [
     "CONSOLIDATION_TFS",
 
     "CONSOLIDATION_PIP_SIZE",
-    "CONSOLIDATION_MAX_RANGE_PIPS",
     "CONSOLIDATION_MIN_CANDLES_INSIDE",
     "CONSOLIDATION_EXIT_HOLD_BARS",
     "CONSOLIDATION_MAX_CANDIDATE_BARS",
     "CONSOLIDATION_MIN_BARS_BEFORE_EARLY_EXIT",
+    "CONSOLIDATION_MIN_RANGE_PIPS_BY_TF",
+    "CONSOLIDATION_MAX_RANGE_PIPS_BY_TF",
+    "CONSOLIDATION_DEFAULT_MIN_RANGE_PIPS",
+    "CONSOLIDATION_DEFAULT_MAX_RANGE_PIPS",
 ]
