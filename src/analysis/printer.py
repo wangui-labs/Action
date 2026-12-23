@@ -867,18 +867,42 @@ def wire_printers(
     bus: EventBus,
     *,
     dump_catchup: bool = True,
+    subscribe: bool = True,
 ) -> tuple[
     EventPrinter,
     LegsPrinter,
     MSSPrinter,
     ConsolidationPrinter,
-]:
+] | None:
     """
-    Attach all printers.
+    Attach printers.
 
-    If dump_catchup=True:
-        1. Write already recorded catch-up events to log files.
-        2. Subscribe live printers so future closed-bar events append.
+    Parameters
+    ----------
+    dump_catchup:
+        If True, replay every event already recorded in bus.replay() into
+        the four log files immediately. Use this when attaching after
+        replay has already finished.
+
+    subscribe:
+        If True, create and subscribe live printers so future published
+        events are appended to the four log files. Use this before replay
+        starts so every replayed event is written as it happens.
+
+    Typical usage
+    -------------
+    Before historical replay (live visibility during replay)::
+
+        wire_printers(analysis.bus, dump_catchup=False, subscribe=True)
+        analysis.catch_up()
+
+    After historical replay (dump once, then live)::
+
+        wire_printers(analysis.bus, dump_catchup=True, subscribe=True)
+
+    Note: calling this twice with subscribe=True creates a second set of
+    printer objects subscribed to the bus, so every event would be written
+    twice. Call it exactly once per Analysis instance.
     """
     _ensure_file_handler(
         _DEFAULT_LOG_PATH,
@@ -912,12 +936,16 @@ def wire_printers(
         )
 
         log.info(
-            "catch-up events dumped all=%s legs=%s mss=%s consolidation=%s",
+            "catch-up events dumped count=%d all=%s legs=%s mss=%s consolidation=%s",
+            len(events),
             _DEFAULT_LOG_PATH,
             _LEGS_LOG_PATH,
             _MSS_LOG_PATH,
             _CONSOLIDATION_LOG_PATH,
         )
+
+    if not subscribe:
+        return None
 
     event_printer = EventPrinter(
         bus,
