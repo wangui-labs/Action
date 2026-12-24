@@ -103,3 +103,28 @@ Is reversal/continuation/neither important? Yes — it's the central question of
 Is what you tested it? You tested *a* version, and it produced output, but the OTE input is provably wrong, the forward window is unstated (likely look-ahead), and the label is dominated by a near-inevitable event. So the 23/3/2/2 split is not yet evidence of anything.
 
 Ship criterion: don't gate on this label until (a) OTE band is correct, (b) window is bounded and logged, (c) you've shown it beats the "B-before-A" base rate. Until then it's a useful diagnostic, not a signal.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+Notes fotr consolidation
+Additionally
+can since we already have a defined  range for the  swings we are looking for
+we can remove anything that does not meet this criteria so we do not waste computation power doing the math for something that does not come to the threshold  
+
+
+or maybe  we can say something like : this pair does not meet the range required  cos i know we are trackign the pair positions in the logs(pair_position     : 7  label=pair#7 (swing_high@21→swing_low@28)
