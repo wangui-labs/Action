@@ -130,7 +130,7 @@ log = logging.getLogger(__name__)
 
 DEFAULT_MIN_RANGE_PIPS = 0.0
 DEFAULT_MAX_RANGE_PIPS = 60.0
-DEFAULT_MIN_CANDLES_INSIDE = 8
+DEFAULT_MIN_CANDLES_INSIDE = 6 #changign the number of candle required to see if the defaulting 4 h timeframe is going t fail less because it failed so emany time
 DEFAULT_EXIT_HOLD_BARS = 2
 DEFAULT_MAX_CANDIDATE_BARS = 30
 
